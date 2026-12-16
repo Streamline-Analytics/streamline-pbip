@@ -1,12 +1,18 @@
 use anyhow::{Result, bail};
+use pbip_core::diff_harvest;
 use pbip_core::edit;
+use pbip_core::enterprise;
 use pbip_core::fs_safe::confine_path;
+use pbip_core::graph;
 use pbip_core::inspect;
+use pbip_core::lineage_docs;
 use pbip_core::lint::{ValidateOptions, validate_report_with_registry};
 use pbip_core::pbir::{PbirReport, VisualPosition};
+use pbip_core::sarif;
 use pbip_core::schema::SchemaRegistry;
 use pbip_core::templates::{DEFAULT_VISUAL_SCHEMA, SUPPORTED_VISUAL_TEMPLATES};
 use pbip_core::tmdl::TmdlModel;
+use pbip_core::wireframe;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -307,6 +313,55 @@ fn tool_defs() -> Vec<ToolDef> {
             }),
         },
         ToolDef {
+            name: "pbip_analyze",
+            description: "Phase 2 intelligence suite: where_used (blast radius), audit_unused (transitive model slimmer), rename_field (atomic TMDL+PBIR rename), bpa (TMDL BPA + perf scorecard), wireframe (SVG page layout), diff (semantic git diff), harvest (Desktop save JSON delta), lineage (SQL/M->TMDL->Visuals + Mermaid), export_docs (Markdown data dictionary), space (structure-aware uniform spacing), and bookmark_switch.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "operation": {
+                        "type": "string",
+                        "enum": ["where_used", "audit_unused", "rename_field", "bpa", "wireframe", "diff", "harvest", "lineage", "export_docs", "space", "bookmark_switch"]
+                    },
+                    "query": { "type": "string", "description": "Field/table/measure for where_used (e.g. 'Sales[Net Revenue]' or '[Net Revenue]')" },
+                    "table": { "type": "string" },
+                    "old_name": { "type": "string" },
+                    "new_name": { "type": "string" },
+                    "is_measure": { "type": "boolean", "default": true },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "page": { "type": "string" },
+                    "dark_mode": { "type": "boolean", "default": true },
+                    "base_ref": { "type": "string", "default": "HEAD" },
+                    "gap_px": { "type": "number", "default": 12.0 },
+                    "visual_a": { "type": "string" },
+                    "visual_b": { "type": "string" },
+                    "label_a": { "type": "string" },
+                    "label_b": { "type": "string" }
+                },
+                "required": ["path", "operation"]
+            }),
+        },
+        ToolDef {
+            name: "pbip_enterprise",
+            description: "Enterprise governance & QA suite: direct_lake (Import->Direct Lake readiness analyzer), fleet_audit (multi-report workspace governance & cross-report metric drift), warehouse_drift (live SQL warehouse schema vs TMDL drift check), reconcile (SQL-to-visual assertion evaluator), and sarif (SARIF 2.1.0 validation output).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "PBIP path (or workspace directory for fleet_audit, or JSON spec path for reconcile)" },
+                    "operation": {
+                        "type": "string",
+                        "enum": ["direct_lake", "fleet_audit", "warehouse_drift", "reconcile", "sarif"]
+                    },
+                    "warehouse_schema": {
+                        "type": "array",
+                        "description": "Array of {table, schema?, columns: [{name, data_type}]} for warehouse_drift"
+                    },
+                    "offline": { "type": "boolean", "default": false }
+                },
+                "required": ["path", "operation"]
+            }),
+        },
+        ToolDef {
             name: "pbip_schema",
             description: "Query valid properties and definitions from Microsoft's official cached PBIR JSON schemas (developer.microsoft.com).",
             input_schema: json!({
@@ -516,6 +571,150 @@ async fn handle_tool(
             };
             let out = edit::bump_release(&report, model.as_ref(), version, note, init)?;
             Ok(serde_json::to_value(out)?)
+        }
+        "pbip_analyze" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
+            let path = check_workspace_boundary(workspace_root, raw)?;
+            let op = args.get("operation").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("operation required"))?;
+            let report = PbirReport::load(&path)?;
+            let load_model_required = || -> Result<TmdlModel> {
+                let d = report
+                    .semantic_model_dir
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("Sibling SemanticModel required"))?;
+                TmdlModel::load(d)
+            };
+            let load_model_optional = || -> Option<TmdlModel> {
+                report.semantic_model_dir.as_deref().and_then(|d| TmdlModel::load(d).ok())
+            };
+            match op {
+                "where_used" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("query required"))?;
+                    let model = load_model_optional();
+                    Ok(serde_json::to_value(graph::where_used(&report, model.as_ref(), q))?)
+                }
+                "audit_unused" => {
+                    let m = load_model_required()?;
+                    Ok(serde_json::to_value(graph::audit_unused(&report, &m))?)
+                }
+                "rename_field" => {
+                    let m = load_model_required()?;
+                    let table = args.get("table").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("table required"))?;
+                    let old_name = args.get("old_name").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("old_name required"))?;
+                    let new_name = args.get("new_name").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("new_name required"))?;
+                    let is_measure = args.get("is_measure").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+                    Ok(serde_json::to_value(graph::rename_field(
+                        &report, &m, table, old_name, new_name, is_measure, dry_run,
+                    )?)?)
+                }
+                "bpa" => {
+                    let model = load_model_optional();
+                    Ok(serde_json::to_value(graph::bpa_and_perf_audit(&report, model.as_ref()))?)
+                }
+                "wireframe" => {
+                    let pq = args.get("page").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("page required"))?;
+                    let page = report.find_page(pq).ok_or_else(|| anyhow::anyhow!("Page not found: {pq:?}"))?;
+                    let dark = args.get("dark_mode").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let model = load_model_optional();
+                    let opts = ValidateOptions {
+                        check_schema: false,
+                        offline: true,
+                        ..ValidateOptions::default()
+                    };
+                    let val = validate_report_with_registry(&report, model.as_ref(), None, &opts, None).await?;
+                    let svg = wireframe::render_page_svg(page, &val.diagnostics, dark);
+                    Ok(json!({ "page": page.display_name, "svg": svg }))
+                }
+                "diff" => {
+                    let base_ref = args.get("base_ref").and_then(|v| v.as_str()).unwrap_or("HEAD");
+                    Ok(serde_json::to_value(diff_harvest::semantic_diff(&report, base_ref)?)?)
+                }
+                "harvest" => {
+                    let base_ref = args.get("base_ref").and_then(|v| v.as_str()).unwrap_or("HEAD");
+                    Ok(serde_json::to_value(diff_harvest::harvest_desktop_save(&report, base_ref)?)?)
+                }
+                "lineage" => {
+                    let model = load_model_optional();
+                    Ok(serde_json::to_value(lineage_docs::build_lineage(&report, model.as_ref()))?)
+                }
+                "export_docs" => {
+                    let model = load_model_optional();
+                    let md = lineage_docs::export_docs_markdown(&report, model.as_ref());
+                    Ok(json!({ "markdown": md }))
+                }
+                "space" => {
+                    let pq = args.get("page").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("page required"))?;
+                    let gap = args.get("gap_px").and_then(|v| v.as_f64()).unwrap_or(12.0);
+                    let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+                    Ok(serde_json::to_value(lineage_docs::space_page_visuals(&report, pq, gap, dry_run)?)?)
+                }
+                "bookmark_switch" => {
+                    let pq = args.get("page").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("page required"))?;
+                    let va = args.get("visual_a").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("visual_a required"))?;
+                    let vb = args.get("visual_b").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("visual_b required"))?;
+                    let la = args.get("label_a").and_then(|v| v.as_str()).unwrap_or("View A");
+                    let lb = args.get("label_b").and_then(|v| v.as_str()).unwrap_or("View B");
+                    Ok(serde_json::to_value(lineage_docs::create_bookmark_switch(&report, pq, va, vb, la, lb)?)?)
+                }
+                other => bail!("Unknown pbip_analyze operation: {other:?}"),
+            }
+        }
+        "pbip_enterprise" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
+            let path = check_workspace_boundary(workspace_root, raw)?;
+            let op = args.get("operation").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("operation required"))?;
+            match op {
+                "direct_lake" => {
+                    let report = PbirReport::load(&path)?;
+                    let md = report
+                        .semantic_model_dir
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("Sibling SemanticModel directory required"))?;
+                    let model = TmdlModel::load(md)?;
+                    Ok(serde_json::to_value(enterprise::analyze_direct_lake_readiness(&model))?)
+                }
+                "fleet_audit" => Ok(serde_json::to_value(enterprise::audit_fleet(&path)?)?),
+                "warehouse_drift" => {
+                    let report = PbirReport::load(&path)?;
+                    let md = report
+                        .semantic_model_dir
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("Sibling SemanticModel directory required"))?;
+                    let model = TmdlModel::load(md)?;
+                    let wh_val = args
+                        .get("warehouse_schema")
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("warehouse_schema array required"))?;
+                    let tables: Vec<enterprise::WarehouseTableSchema> = serde_json::from_value(wh_val)?;
+                    Ok(serde_json::to_value(enterprise::check_warehouse_drift(&model, &tables))?)
+                }
+                "reconcile" => Ok(serde_json::to_value(enterprise::evaluate_reconciliation(&path)?)?),
+                "sarif" => {
+                    let report = PbirReport::load(&path)?;
+                    let (model, model_err) = match report.semantic_model_dir.as_deref() {
+                        Some(d) => match TmdlModel::load(d) {
+                            Ok(m) => (Some(m), None),
+                            Err(e) => (None, Some(e.to_string())),
+                        },
+                        None => (None, None),
+                    };
+                    let opts = ValidateOptions {
+                        offline: args.get("offline").and_then(|v| v.as_bool()).unwrap_or(false),
+                        ..ValidateOptions::default()
+                    };
+                    let res = validate_report_with_registry(
+                        &report,
+                        model.as_ref(),
+                        model_err.as_deref(),
+                        &opts,
+                        Some(registry),
+                    )
+                    .await?;
+                    Ok(sarif::to_sarif(&res))
+                }
+                other => bail!("Unknown pbip_enterprise operation: {other:?}"),
+            }
         }
         "pbip_schema" => {
             let url = args

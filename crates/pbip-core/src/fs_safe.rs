@@ -308,6 +308,61 @@ pub fn display_clean_path(path: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
+/// Safely write a user-specified CLI output file (e.g. `--output report.svg` or blueprint)
+/// without following symlinks on the target or any existing ancestor, and without double-joining
+/// relative paths. Uses `create_new(true)` sibling temp file + atomic rename.
+pub fn write_user_output_atomic(path: &Path, content: &str, meta: FileMeta) -> Result<PathBuf> {
+    for c in path.components() {
+        if matches!(c, Component::ParentDir) {
+            bail!("Path traversal '..' rejected in output path: {}", path.display());
+        }
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let parent = abs
+        .parent()
+        .ok_or_else(|| anyhow!("Output path has no parent: {}", abs.display()))?;
+    let file_name = abs
+        .file_name()
+        .ok_or_else(|| anyhow!("Output path has no filename: {}", abs.display()))?
+        .to_os_string();
+
+    // Check every existing ancestor for symlinks BEFORE creating directories
+    let mut probe = abs.as_path();
+    loop {
+        if let Ok(m) = probe.symlink_metadata() {
+            if m.file_type().is_symlink() {
+                bail!("Refusing symlink in output path: {}", probe.display());
+            }
+            break;
+        }
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => break,
+        }
+    }
+    fs::create_dir_all(parent)?;
+    let canon_parent = parent.canonicalize()?;
+    write_text_atomic(&canon_parent, &canon_parent.join(file_name), content, meta)
+}
+
+/// Safely read a user-specified CLI input file (e.g. blueprint or schema JSON) rejecting symlinks
+/// and enforcing `max_bytes`.
+pub fn read_user_file_safe(path: &Path, max_bytes: usize) -> Result<(String, FileMeta)> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let parent = abs
+        .parent()
+        .ok_or_else(|| anyhow!("Input path has no parent: {}", abs.display()))?;
+    read_text_confined(parent, &abs, max_bytes)
+}
+
 /// Generate a 20-character lowercase hex ID matching Power BI Desktop's PBIR identifier format.
 pub fn generate_pbir_id(seed: &str) -> String {
     let mut h = Sha256::new();

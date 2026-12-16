@@ -3,3 +3,5 @@
 .DS_Store
 *.log
 .env
+editors/vscode/node_modules
+editors/vscode/dist

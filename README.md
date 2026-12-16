@@ -1,93 +1,86 @@
 # streamline-pbip
 
-Clean-room, **MIT-licensed**, pure-Rust Power BI **PBIP / PBIR / TMDL** validator, linter, safe editor, and MCP server — built for macOS, Linux (CI & local AI rigs), and Windows.
+Clean-room, **MIT-licensed**, pure-Rust Power BI **PBIP / PBIR / TMDL** validator, linter, dependency graph, SVG wireframe engine, IDE integration, CI gate, and MCP server — built for macOS, Linux (CI & local AI rigs), and Windows.
 
-> Built by [Streamline Analytics](https://www.streamlineanalytics.ai/) against Microsoft's public PBIR and TMDL specifications and official `developer.microsoft.com/json-schemas/fabric/` schemas.
+> Built by [Streamline Analytics](https://www.streamlineanalytics.ai/) against Microsoft's public PBIR and TMDL specifications and official `developer.microsoft.com/json-schemas/fabric/` JSON schemas.
 
 ---
 
-## Why `streamline-pbip`?
+## Capabilities (Phases 1–5)
 
-- **Commercial-safe & MIT:** Zero proprietary or non-commercial licensing restrictions.
-- **Native cross-platform binary:** Runs identically on macOS ARM64, Linux x64/ARM64 (GitHub Actions CI & local LLM hosts), and Windows x64/ARM64.
-- **Single-pass PBIR + TMDL validation (~20–40 ms):**
-  - Official Microsoft `$schema` validation (auto-fetched & cached strictly from `https://developer.microsoft.com/json-schemas/fabric/` with `--offline` mode)
-  - Cross-layer PBIR → TMDL field/measure resolution (`FIELD_NOT_FOUND`, `FIELD_TABLE_NOT_FOUND`)
-  - TMDL structural lints (`TMDL_DUPLICATE_MEASURE`, `TMDL_ORPHAN_LINE`, `TMDL_UNCLOSED_FENCE`, `TMDL_ENTITY_REMOVE_COLUMNS`)
-  - **Power BI Desktop trap detector:** `Z_ORDER_OCCLUSION`, `OFF_CANVAS`, `UNQUOTED_LITERAL` (`SQInExpr.accept` / `visitCompare`), `SORT_DISPLAY_NAME`, `CF_MISSING_SELECTOR`, `STALE_BOOKMARK_*`, `TEXTBOX_FORMAT_DRIFT`, `DUPLICATE_PROSE`, `LINE_ENDING_DRIFT`
-  - Optional `.pbip-contract.toml` measure invariants & version parity checks
-- **Atomic, CRLF/BOM-preserving edits:** Move/resize/align visuals, edit titles/borders/backgrounds, set textbox body text, set solid page canvas colour, scaffold from 15 core visual templates, role-aware hex recolouring, and atomic release version bumps (with an optional clean default Report Information page blueprint).
-- **Compact MCP server (`streamline-pbip mcp`):** 6 typed, low-token tools designed for both cloud and local LLMs.
+### Phase 1 — Core PBIR + TMDL Engine, Validator & Safe Editor
+- **Official Microsoft `$schema` validator:** Auto-fetches & caches Microsoft Fabric PBIR schemas (including nested `$ref`s) strictly from `https://developer.microsoft.com/json-schemas/fabric/`, with `--offline` support.
+- **Cross-layer PBIR → TMDL validation:** Checks visual projections, sorts, filters (including aliased `SourceRef.Source`), conditional formats, and `reportExtensions.json` against sibling TMDL tables/columns/measures/hierarchies.
+- **Desktop-trap linter:** Catches `Z_ORDER_OCCLUSION`, `OFF_CANVAS`, `UNQUOTED_LITERAL` (`SQInExpr.accept`/`visitCompare`), `SORT_DISPLAY_NAME`, `CF_MISSING_SELECTOR`, `STALE_BOOKMARK_*`, `BOOKMARK_MISSING_FILE`, `TEXTBOX_FORMAT_DRIFT`, `DUPLICATE_PROSE`, `TMDL_DUPLICATE_MEASURE`, `TMDL_ENTITY_REMOVE_COLUMNS`, and optional `.pbip-contract.toml` invariants + version parity.
+- **Atomic, CRLF/BOM-preserving edits:** Move/resize/align visuals, edit titles/styles/textbox text/solid page canvas colour, create from 15 core visual templates, role-aware hex recolouring, and atomic release version bumps (with an optional clean default Report Information page blueprint).
+
+### Phase 2 — Intelligence, SVG Wireframes, Lineage & Blueprints
+- **Unified Dependency Graph:** `where-used` (blast radius), `audit-unused` (full fixpoint transitive dead-weight slimmer across measures, calculated columns, calculated tables/Field Parameters, and bridge tables), and TMDL/DAX-lexer-safe atomic `rename-field`.
+- **Built-in TMDL BPA & Performance Scorecard:** `bpa` checks visual density, bi-directional relationships, `LocalDateTable_*` bloat, unhidden FKs, `isAvailableInMdx`, missing `formatString`, and `FILTER(ALL(...))` patterns.
+- **Instant SVG Page Wireframes (`wireframe`):** Zero-Desktop vector SVG layout rendering (<60 ms) with red highlights on occluded/off-canvas visuals, plus overlaid green/red/amber before/after layout diffs.
+- **Semantic Diff & Desktop-Save Harvester:** `diff` (10-line summary vs `HEAD`/`main`) and `harvest` (structural JSON key/scalar delta cutting through Desktop formatting noise).
+- **End-to-End Lineage, Data Dictionary, Uniform Spacing, Bookmark Switches & Blueprints:** `lineage` (SQL/M → TMDL → Visuals + Mermaid), `export-docs`, structure-aware `space`, `bookmark-switch`, and portable `blueprint save/apply`.
+
+### Phase 3 — Linux CI Gate, SARIF 2.1.0 & Auto-Updating Schemas
+- `streamline-pbip validate <path> --format sarif` emits standard **SARIF 2.1.0** for GitHub Code Scanning & inline PR annotations.
+- Reusable Linux workflow: `.github/workflows/pbip-check.yml`.
+- Weekly schema watcher: `.github/workflows/schema-watcher.yml` tracks `microsoft/json-schemas`.
+- Cross-platform release pipeline: macOS ARM64, Linux x64/ARM64, Windows x64.
+
+### Phase 4 — VS Code / Cursor / Antigravity Extension (`editors/vscode/`)
+- Live PBIR + TMDL squigglies on save (~15–40 ms via persistent `streamline-pbip mcp`).
+- Hover `where_used` blast radius on `[Measure]` and visual bindings.
+- One-click Quick Fixes for `Z_ORDER_OCCLUSION`.
+- Strict-CSP **Interactive SVG Page Wireframe Webview** (click to jump to `visual.json`, or drag & snap-to-grid to reposition visuals natively on macOS/Linux).
+
+### Phase 5 — Enterprise Governance & QA
+- **`warehouse-drift`:** Compares a TMDL semantic model against a live SQL warehouse schema JSON snapshot (e.g., from Streamline Studio) to catch dropped columns, type mismatches, and new unmapped columns before refresh fails.
+- **`direct-lake`:** Import → Direct Lake migration readiness analyzer flagging calculated columns, calculated tables, Auto Date/Time, M transforms, and bi-directional relationships with remediation steps.
+- **`fleet-audit`:** Scans an entire workspace of 20+ PBIP reports in <1 second to report BPA scores, Direct Lake readiness, and **cross-report DAX metric-drift conflicts**.
+- **`reconcile`:** Evaluates SQL-to-rendered-visual numeric assertions within configurable tolerance.
 
 ---
 
 ## Quick Start
 
 ```bash
-# Build from source (requires Rust 1.85+)
 cargo build --release
 
-# Validate a PBIP report + sibling TMDL semantic model
-./target/release/streamline-pbip validate path/to/MyReport.pbip
+# Validate PBIP + TMDL (text, JSON, or SARIF 2.1.0)
+./target/release/streamline-pbip validate path/to/Report.pbip
+./target/release/streamline-pbip validate path/to/Report.pbip --format sarif > results.sarif
 
-# Machine-readable JSON output for CI or scripts
-./target/release/streamline-pbip validate path/to/MyReport.Report --json
+# Intelligence & layout
+./target/release/streamline-pbip inspect path/to/Report.pbip
+./target/release/streamline-pbip where-used path/to/Report.pbip "[Net Revenue]"
+./target/release/streamline-pbip audit-unused path/to/Report.pbip
+./target/release/streamline-pbip bpa path/to/Report.pbip
+./target/release/streamline-pbip wireframe path/to/Report.pbip --page "Executive Summary" --output summary.svg
+./target/release/streamline-pbip lineage path/to/Report.pbip
+./target/release/streamline-pbip export-docs path/to/Report.pbip --output DATA_DICTIONARY.md
 
-# Inspect report overview or a single page's visuals
-./target/release/streamline-pbip inspect path/to/MyReport.Report
-./target/release/streamline-pbip inspect path/to/MyReport.Report --page "Executive Summary"
-
-# Bump release version (updates TMDL Version measure + Report Information Release Notes)
-./target/release/streamline-pbip release path/to/MyReport.Report \
-  --version 1.2.0 --note "Added YoY variance cards" --init-info-page
-
-# Query Microsoft's official PBIR schema definitions
-./target/release/streamline-pbip schema title
+# Enterprise governance & QA
+./target/release/streamline-pbip fleet-audit path/to/PowerBI_Workspace/
+./target/release/streamline-pbip direct-lake path/to/Report.pbip
+./target/release/streamline-pbip warehouse-drift path/to/Report.pbip --schema-json warehouse.json
+./target/release/streamline-pbip reconcile qa_assertions.json
 ```
 
 ---
 
-## MCP Server Configuration
+## MCP Server (`streamline-pbip mcp`)
 
-Register `streamline-pbip mcp` in any MCP-compatible client (Cursor, VS Code, Windsurf, or local agent harnesses):
+Exposes **8 compact, typed MCP tools** (`pbip_validate`, `pbip_inspect`, `pbip_edit`, `pbip_layout`, `pbip_release`, `pbip_analyze`, `pbip_enterprise`, `pbip_schema`) with optional `--workspace-root <DIR>` boundary confinement:
 
 ```json
 {
   "mcpServers": {
     "streamline-pbip": {
       "command": "streamline-pbip",
-      "args": ["mcp"]
+      "args": ["mcp", "--workspace-root", "/path/to/workspace"]
     }
   }
 }
-```
-
-### Exposed MCP Tools
-
-| Tool | Purpose |
-|---|---|
-| `pbip_validate` | Full PBIR `$schema` + TMDL + cross-layer fields + Desktop-trap + contract validation |
-| `pbip_inspect` | Compact report overview or per-page visual/coordinate/field breakdown |
-| `pbip_edit` | Atomic title, style, textbox text, solid page background, page/visual creation, hex recolour |
-| `pbip_layout` | Move, resize, reorder z-index, and align/distribute visuals |
-| `pbip_release` | Atomic version bump across TMDL + Release Notes (with optional clean Info Page scaffold) |
-| `pbip_schema` | Inspect properties & definitions from cached official Microsoft PBIR JSON schemas |
-
----
-
-## Optional `.pbip-contract.toml`
-
-Drop a `.pbip-contract.toml` in your PBIP repo to enforce domain invariants in CI:
-
-```toml
-version_parity = true
-require_info_page = true
-
-[[measures]]
-name = "Net Revenue"
-must_contain = ["fact_sales"]
-must_not_contain = ["legacy_temp_flag"]
-reason = "Prevent accidental filter regression"
 ```
 
 ---

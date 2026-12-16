@@ -1,0 +1,85 @@
+{
+  "name": "streamline-pbip",
+  "displayName": "Streamline PBIP — Power BI PBIR & TMDL IDE, Wireframe Editor & SQL Drift",
+  "description": "Live Power BI PBIP/PBIR/TMDL diagnostics, hover where-used, one-click quick fixes, interactive SVG page wireframe layout editor, lineage, and SQL warehouse drift checks powered by pure-Rust streamline-pbip.",
+  "version": "0.1.0",
+  "publisher": "streamline-analytics",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "streamline-pbip executes a local Rust binary and requires a trusted workspace."
+    }
+  },
+  "categories": [
+    "Data Science",
+    "Linters",
+    "Visualization"
+  ],
+  "activationEvents": [
+    "workspaceContains:**/*.pbip",
+    "workspaceContains:**/definition/report.json"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "build": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "streamlinePbip.validate",
+        "title": "Streamline PBIP: Validate Report + TMDL"
+      },
+      {
+        "command": "streamlinePbip.wireframe",
+        "title": "Streamline PBIP: Open Interactive Page Wireframe"
+      },
+      {
+        "command": "streamlinePbip.lineage",
+        "title": "Streamline PBIP: Show End-to-End Lineage (SQL -> TMDL -> Visuals)"
+      },
+      {
+        "command": "streamlinePbip.bpa",
+        "title": "Streamline PBIP: Run TMDL BPA & Performance Scorecard"
+      },
+      {
+        "command": "streamlinePbip.auditUnused",
+        "title": "Streamline PBIP: Audit Unused Tables, Measures & Columns"
+      },
+      {
+        "command": "streamlinePbip.directLake",
+        "title": "Streamline PBIP: Analyze Direct Lake Readiness"
+      }
+    ],
+    "configuration": {
+      "title": "Streamline PBIP",
+      "properties": {
+        "streamlinePbip.binaryPath": {
+          "type": "string",
+          "scope": "application",
+          "default": "streamline-pbip",
+          "description": "Path to the streamline-pbip Rust binary (application-scoped; cannot be overridden by workspace settings)"
+        },
+        "streamlinePbip.offlineSchemas": {
+          "type": "boolean",
+          "default": false,
+          "description": "Only use cached Microsoft PBIR schemas (no network requests)"
+        },
+        "streamlinePbip.validateOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically validate PBIP/TMDL on save"
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.96.0",
+    "typescript": "^5.7.0"
+  }
+}

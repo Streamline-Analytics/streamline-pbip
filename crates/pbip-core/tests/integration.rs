@@ -191,3 +191,79 @@ async fn end_to_end_validate_edit_and_release_flow() {
     let rec = edit::recolour_hex(&report, &cmap, None).unwrap();
     assert!(!rec.modified_files.is_empty());
 }
+
+#[tokio::test]
+async fn phase2_intelligence_wireframes_rename_and_blueprints() {
+    use pbip_core::{graph, lineage_docs, wireframe};
+
+    let dir = tempfile::tempdir().unwrap();
+    scaffold_synthetic_pbip(dir.path());
+
+    // Add a helper measure + an unused measure to verify transitive audit_unused & rename_field
+    let sales_tmdl = dir.path().join("Demo.SemanticModel/definition/tables/Sales.tmdl");
+    fs::write(
+        &sales_tmdl,
+        "table Sales\r\n\tcolumn Amount\r\n\t\tdataType: double\r\n\tcolumn UnusedCol\r\n\t\tdataType: string\r\n\tmeasure 'Helper Amount' = SUM(Sales[Amount])\r\n\tmeasure 'Net Revenue' = [Helper Amount] * 1.1\r\n\t\tformatString: $#,0\r\n\tmeasure 'Dead Measure' = 42\r\n\tmeasure Version = \"v1.0.0\"\r\n\tpartition Sales = m\r\n\t\tmode: import\r\n\t\tsource =\r\n\t\t\tlet\r\n\t\t\t\tSource = Sql.Database(\"sql.example.com\", \"AnalyticsDB\")\r\n\t\t\tin\r\n\t\t\t\tSource\r\n",
+    )
+    .unwrap();
+
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let model = TmdlModel::load(report.semantic_model_dir.as_deref().unwrap()).unwrap();
+
+    // 1. where_used
+    let wu = graph::where_used(&report, Some(&model), "Sales[Net Revenue]");
+    assert_eq!(wu.visual_hits.len(), 1);
+    let wu_helper = graph::where_used(&report, Some(&model), "[Helper Amount]");
+    assert_eq!(wu_helper.dax_hits.len(), 1);
+
+    // 2. audit_unused (transitive: Helper Amount MUST be live, Dead Measure & UnusedCol MUST be unused!)
+    let unused = graph::audit_unused(&report, &model);
+    assert!(unused.unused_measures.iter().any(|u| u.name.as_deref() == Some("Dead Measure")));
+    assert!(!unused.unused_measures.iter().any(|u| u.name.as_deref() == Some("Helper Amount")));
+    assert!(unused.unused_columns.iter().any(|u| u.name.as_deref() == Some("UnusedCol")));
+    assert!(!unused.unused_columns.iter().any(|u| u.name.as_deref() == Some("Amount")));
+
+    // 3. Atomic cross-layer rename_field (Net Revenue -> Gross Revenue across TMDL + PBIR)
+    let ren = graph::rename_field(&report, &model, "Sales", "Net Revenue", "Gross Revenue", true, false).unwrap();
+    assert!(ren.tmdl_changes >= 1);
+    assert!(ren.pbir_changes >= 1);
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let model = TmdlModel::load(report.semantic_model_dir.as_deref().unwrap()).unwrap();
+    assert!(model.has_measure("Sales", "Gross Revenue"));
+    let val = validate_report(
+        &report,
+        Some(&model),
+        &ValidateOptions { check_schema: false, ..ValidateOptions::default() },
+    )
+    .await
+    .unwrap();
+    assert!(val.valid, "post-rename validation failed: {:?}", val.diagnostics);
+
+    // 4. SVG wireframe + BPA + Lineage + Export Docs
+    let svg = wireframe::render_page_svg(&report.pages[0], &val.diagnostics, true);
+    assert!(svg.starts_with("<svg ") && svg.contains("Gross Revenue"));
+    let bpa = graph::bpa_and_perf_audit(&report, Some(&model));
+    assert!(bpa.score <= 100);
+    let lin = lineage_docs::build_lineage(&report, Some(&model));
+    assert_eq!(lin.sources.len(), 1);
+    assert_eq!(lin.sources[0].connector, "Sql.Database");
+    assert!(lin.mermaid.contains("flowchart LR"));
+    let docs = lineage_docs::export_docs_markdown(&report, Some(&model));
+    assert!(docs.contains("Data Dictionary") && docs.contains("Gross Revenue"));
+
+    // 5. Blueprint save & apply + Bookmark switch + Uniform spacing
+    let bp_file = dir.path().join("header.blueprint.json");
+    lineage_docs::save_blueprint(&report, "Executive Summary", None, "demo-bp", &bp_file).unwrap();
+    let created = lineage_docs::apply_blueprint(&report, "Executive Summary", &bp_file).unwrap();
+    assert_eq!(created.len(), 1);
+
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let v0 = report.pages[0].visuals[0].id.clone();
+    let v1 = report.pages[0].visuals[1].id.clone();
+    let sw = lineage_docs::create_bookmark_switch(&report, "Executive Summary", &v0, &v1, "Table", "Chart").unwrap();
+    assert_eq!(sw.modified_files.len(), 3);
+
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let sp = lineage_docs::space_page_visuals(&report, "Executive Summary", 12.0, false).unwrap();
+    assert_eq!(sp.gap_px, 12.0);
+}

@@ -1,0 +1,80 @@
+name: Microsoft PBIR Schema Watcher
+
+on:
+  schedule:
+    # Weekly Monday 02:00 UTC
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check-schemas:
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Snapshot latest Microsoft Fabric PBIR schema versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+
+          API_PREFIX = "https://api.github.com/repos/microsoft/json-schemas/"
+          SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+          headers = {
+              "User-Agent": "streamline-pbip-schema-watcher",
+              "Accept": "application/vnd.github+json",
+          }
+          token = os.environ.get("GH_TOKEN", "").strip()
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          def fetch_json(url: str):
+              if not url.startswith(API_PREFIX):
+                  raise ValueError(f"Blocked unexpected URL: {url}")
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return json.loads(r.read().decode())
+
+          items = fetch_json(API_PREFIX + "contents/fabric/item/report/definition")
+          summary = {}
+          for item in items:
+              if item.get("type") == "dir":
+                  name = item["name"]
+                  sub = fetch_json(item["url"])
+                  vers = []
+                  for v in sub:
+                      if v.get("type") == "dir":
+                          m = SEMVER_RE.match(v["name"])
+                          if m:
+                              vers.append((tuple(int(g) for g in m.groups()), v["name"]))
+                  if vers:
+                      vers.sort(key=lambda x: x[0])
+                      summary[name] = vers[-1][1]
+
+          with open("schemas-latest.json", "w") as f:
+              json.dump(summary, f, indent=2, sort_keys=True)
+              f.write("\n")
+          PY
+      - name: Open or update rolling PR if schema versions changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet schemas-latest.json 2>/dev/null && [ -z "$(git status --porcelain schemas-latest.json)" ]; then
+            echo "No schema version changes."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          branch="chore/schema-versions-latest"
+          git checkout -B "$branch"
+          git add schemas-latest.json
+          git commit -m "chore: refresh Microsoft Fabric PBIR schema version index"
+          git push --force-with-lease -u origin "$branch"
+          if [ -z "$(gh pr list --head "$branch" --state open --json number -q '.[0].number')" ]; then
+            gh pr create --title "chore: refresh Microsoft Fabric PBIR schema versions" --body "Automated weekly snapshot of latest Microsoft Fabric PBIR schema versions from microsoft/json-schemas."
+          fi

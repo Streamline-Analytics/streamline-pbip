@@ -22,6 +22,7 @@ pub struct TmdlColumn {
     pub is_hidden: bool,
     pub sort_by_column: Option<String>,
     pub is_available_in_mdx: Option<bool>,
+    pub source_column: Option<String>,
     pub expression: Option<String>,
     pub file: String,
     pub line: usize,
@@ -590,6 +591,7 @@ fn parse_table_tmdl(
                     is_hidden: false,
                     sort_by_column: None,
                     is_available_in_mdx: None,
+                    source_column: None,
                     expression: expr,
                     file: rel_path.to_string(),
                     line: lineno,
@@ -691,6 +693,8 @@ fn parse_table_tmdl(
                     columns[ci].sort_by_column = Some(unquote_tmdl_name(v));
                 } else if let Some(v) = trimmed.strip_prefix("isAvailableInMdx:") {
                     columns[ci].is_available_in_mdx = Some(v.trim() == "true");
+                } else if let Some(v) = trimmed.strip_prefix("sourceColumn:") {
+                    columns[ci].source_column = Some(unquote_tmdl_name(v));
                 }
             }
             ActiveBlock::Hierarchy(hi) => {
@@ -792,7 +796,22 @@ fn parse_relationships(text: &str, rel_path: &str, out: &mut Vec<TmdlRelationshi
     }
 }
 
-fn split_table_dot_col(s: &str) -> Option<(String, String)> {
+pub fn quote_tmdl_ident(name: &str) -> String {
+    let needs_quote = name.is_empty()
+        || name.chars().next().is_some_and(|c| c.is_ascii_digit())
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "table" | "column" | "measure" | "partition" | "hierarchy" | "level" | "relationship" | "model" | "annotation"
+        );
+    if needs_quote {
+        format!("'{}'", name.replace('\'', "''"))
+    } else {
+        name.to_string()
+    }
+}
+
+pub fn split_table_dot_col(s: &str) -> Option<(String, String)> {
     let s = s.trim();
     if let Some(after) = s.strip_prefix('\'') {
         let mut tbl = String::new();

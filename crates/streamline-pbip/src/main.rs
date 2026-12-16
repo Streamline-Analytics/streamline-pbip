@@ -2,16 +2,29 @@ mod mcp;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use pbip_core::diff_harvest;
 use pbip_core::edit;
+use pbip_core::enterprise;
+use pbip_core::fs_safe::{FileMeta, MAX_TEXT_FILE_BYTES, read_user_file_safe, write_user_output_atomic};
+use pbip_core::graph;
 use pbip_core::inspect;
+use pbip_core::lineage_docs;
 use pbip_core::lint::{Severity, ValidateOptions, validate_report_with_registry};
 use pbip_core::pbir::{PbirReport, VisualPosition};
+use pbip_core::sarif;
 use pbip_core::schema::SchemaRegistry;
 use pbip_core::templates::DEFAULT_VISUAL_SCHEMA;
 use pbip_core::tmdl::TmdlModel;
+use pbip_core::wireframe;
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+fn write_stdout_line(s: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{s}");
+}
 
 #[derive(Parser)]
 #[command(
@@ -46,6 +59,9 @@ enum Cmd {
         /// Offline mode (use cached schemas only; never make network requests)
         #[arg(long)]
         offline: bool,
+        /// Output format: text | json | sarif
+        #[arg(long, default_value = "text")]
+        format: String,
     },
     /// Inspect report overview or detailed page visuals
     Inspect {
@@ -85,11 +101,142 @@ enum Cmd {
         #[arg(long)]
         offline: bool,
     },
+    /// Query blast radius (where a table/column/measure is used across PBIR + TMDL)
+    WhereUsed {
+        path: PathBuf,
+        query: String,
+    },
+    /// Transitive model slimmer: find unused tables, measures, and columns
+    AuditUnused {
+        path: PathBuf,
+    },
+    /// Atomic cross-layer rename of a column or measure across TMDL + PBIR
+    RenameField {
+        path: PathBuf,
+        #[arg(long)]
+        table: String,
+        #[arg(long)]
+        old_name: String,
+        #[arg(long)]
+        new_name: String,
+        /// Treat target as a column instead of a measure
+        #[arg(long)]
+        column: bool,
+        /// Apply edits (default is dry-run preview)
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Built-in TMDL Best Practice Analyzer + static performance scorecard
+    Bpa {
+        path: PathBuf,
+    },
+    /// Render an instant SVG page wireframe (highlights overlaps & occlusions in red)
+    Wireframe {
+        path: PathBuf,
+        #[arg(long)]
+        page: String,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        light: bool,
+    },
+    /// Semantic PBIP/PBIR/TMDL diff against a git ref (default HEAD)
+    Diff {
+        path: PathBuf,
+        #[arg(long, default_value = "HEAD")]
+        base_ref: String,
+    },
+    /// Structural JSON delta of Power BI Desktop saves against git HEAD
+    Harvest {
+        path: PathBuf,
+        #[arg(long, default_value = "HEAD")]
+        base_ref: String,
+    },
+    /// End-to-end lineage (SQL/M -> TMDL -> DAX -> Visuals) + Mermaid diagram
+    Lineage {
+        path: PathBuf,
+    },
+    /// Export a Markdown Data Dictionary + Mermaid ERD from a PBIP folder
+    ExportDocs {
+        path: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Structure-aware uniform spacing reflow on a report page
+    Space {
+        path: PathBuf,
+        #[arg(long)]
+        page: String,
+        #[arg(long, default_value_t = 12.0)]
+        gap: f64,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Wire a 2-state bookmark view-switch swapping two visuals on a page
+    BookmarkSwitch {
+        path: PathBuf,
+        #[arg(long)]
+        page: String,
+        #[arg(long)]
+        visual_a: String,
+        #[arg(long)]
+        visual_b: String,
+        #[arg(long, default_value = "View A")]
+        label_a: String,
+        #[arg(long, default_value = "View B")]
+        label_b: String,
+    },
+    /// Save or apply portable page/component JSON blueprints
+    Blueprint {
+        #[command(subcommand)]
+        action: BlueprintCmd,
+    },
+    /// Analyze Import -> Direct Lake migration readiness for a semantic model
+    DirectLake {
+        path: PathBuf,
+    },
+    /// Multi-report workspace fleet governance & cross-report metric drift audit
+    FleetAudit {
+        workspace_dir: PathBuf,
+    },
+    /// Check TMDL semantic model against a live warehouse schema JSON snapshot
+    WarehouseDrift {
+        path: PathBuf,
+        /// Path to JSON array of {table, schema?, columns: [{name, data_type}]}
+        #[arg(long)]
+        schema_json: PathBuf,
+    },
+    /// Evaluate SQL-to-visual reconciliation assertions from a JSON spec file
+    Reconcile {
+        spec_json: PathBuf,
+    },
     /// Run the compact stdio JSON-RPC 2.0 MCP server
     Mcp {
         /// Optional workspace directory boundary (rejects paths outside this directory)
         #[arg(long)]
         workspace_root: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlueprintCmd {
+    Save {
+        path: PathBuf,
+        #[arg(long)]
+        page: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long = "visual")]
+        visuals: Vec<String>,
+    },
+    Apply {
+        path: PathBuf,
+        #[arg(long)]
+        page: String,
+        #[arg(long)]
+        blueprint: PathBuf,
     },
 }
 
@@ -236,6 +383,7 @@ async fn run() -> Result<ExitCode> {
             no_fields,
             no_layout,
             offline,
+            format,
         } => {
             let report = PbirReport::load(&path)?;
             let (model, model_err) = match report.semantic_model_dir.as_deref() {
@@ -266,11 +414,13 @@ async fn run() -> Result<ExitCode> {
                 reg.as_mut(),
             )
             .await?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
+            if format.eq_ignore_ascii_case("sarif") {
+                write_stdout_line(&serde_json::to_string_pretty(&sarif::to_sarif(&res))?);
+            } else if cli.json || format.eq_ignore_ascii_case("json") {
+                write_stdout_line(&serde_json::to_string_pretty(&res)?);
             } else {
                 let status = if res.valid { "VALID" } else { "INVALID" };
-                println!(
+                write_stdout_line(&format!(
                     "{status} — {} pages, {} visuals, {} bookmarks, {} TMDL tables ({} measures) | {} errors, {} warnings, {} info",
                     res.stats.pages,
                     res.stats.visuals,
@@ -280,7 +430,7 @@ async fn run() -> Result<ExitCode> {
                     res.error_count,
                     res.warning_count,
                     res.info_count,
-                );
+                ));
                 for d in &res.diagnostics {
                     let tag = match d.severity {
                         Severity::Error => "ERROR",
@@ -292,7 +442,7 @@ async fn run() -> Result<ExitCode> {
                         (_, Some(p)) => format!("{} ({p})", d.file),
                         _ => d.file.clone(),
                     };
-                    println!("  [{tag}] {} @ {}: {}", d.code, loc, d.message);
+                    write_stdout_line(&format!("  [{tag}] {} @ {}: {}", d.code, loc, d.message));
                 }
             }
             Ok(if res.valid { ExitCode::SUCCESS } else { ExitCode::from(1) })
@@ -405,6 +555,158 @@ async fn run() -> Result<ExitCode> {
             let out = edit::bump_release(&report, model.as_ref(), &version, &note, init_info_page)?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::WhereUsed { path, query } => {
+            let report = PbirReport::load(&path)?;
+            let model = match report.semantic_model_dir.as_deref() {
+                Some(d) => Some(TmdlModel::load(d)?),
+                None => None,
+            };
+            write_stdout_line(&serde_json::to_string_pretty(&graph::where_used(&report, model.as_ref(), &query))?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::AuditUnused { path } => {
+            let report = PbirReport::load(&path)?;
+            let model_dir = report
+                .semantic_model_dir
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Sibling SemanticModel directory required"))?;
+            let model = TmdlModel::load(model_dir)?;
+            write_stdout_line(&serde_json::to_string_pretty(&graph::audit_unused(&report, &model))?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::RenameField { path, table, old_name, new_name, column, apply } => {
+            let report = PbirReport::load(&path)?;
+            let model_dir = report
+                .semantic_model_dir
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Sibling SemanticModel directory required"))?;
+            let model = TmdlModel::load(model_dir)?;
+            let out = graph::rename_field(&report, &model, &table, &old_name, &new_name, !column, !apply)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Bpa { path } => {
+            let report = PbirReport::load(&path)?;
+            let model = match report.semantic_model_dir.as_deref() {
+                Some(d) => Some(TmdlModel::load(d)?),
+                None => None,
+            };
+            write_stdout_line(&serde_json::to_string_pretty(&graph::bpa_and_perf_audit(&report, model.as_ref()))?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Wireframe { path, page, output, light } => {
+            let report = PbirReport::load(&path)?;
+            let model = report.semantic_model_dir.as_deref().and_then(|d| TmdlModel::load(d).ok());
+            let pg = report
+                .find_page(&page)
+                .ok_or_else(|| anyhow::anyhow!("Page not found: {page:?}"))?;
+            let opts = ValidateOptions { check_schema: false, offline: true, ..ValidateOptions::default() };
+            let val = validate_report_with_registry(&report, model.as_ref(), None, &opts, None).await?;
+            let svg = wireframe::render_page_svg(pg, &val.diagnostics, !light);
+            if let Some(out_path) = output {
+                write_user_output_atomic(&out_path, &svg, FileMeta { has_bom: false, line_ending: pbip_core::fs_safe::LineEnding::Lf })?;
+                write_stdout_line(&format!("Wrote wireframe SVG ({} bytes) to {}", svg.len(), out_path.display()));
+            } else {
+                write_stdout_line(&svg);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Diff { path, base_ref } => {
+            let report = PbirReport::load(&path)?;
+            println!("{}", serde_json::to_string_pretty(&diff_harvest::semantic_diff(&report, &base_ref)?)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Harvest { path, base_ref } => {
+            let report = PbirReport::load(&path)?;
+            println!("{}", serde_json::to_string_pretty(&diff_harvest::harvest_desktop_save(&report, &base_ref)?)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Lineage { path } => {
+            let report = PbirReport::load(&path)?;
+            let model = match report.semantic_model_dir.as_deref() {
+                Some(d) => Some(TmdlModel::load(d)?),
+                None => None,
+            };
+            println!("{}", serde_json::to_string_pretty(&lineage_docs::build_lineage(&report, model.as_ref()))?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::ExportDocs { path, output } => {
+            let report = PbirReport::load(&path)?;
+            let model = match report.semantic_model_dir.as_deref() {
+                Some(d) => Some(TmdlModel::load(d)?),
+                None => None,
+            };
+            let md = lineage_docs::export_docs_markdown(&report, model.as_ref());
+            if let Some(out_path) = output {
+                write_user_output_atomic(&out_path, &md, FileMeta { has_bom: false, line_ending: pbip_core::fs_safe::LineEnding::Lf })?;
+                write_stdout_line(&format!("Wrote data dictionary ({} bytes) to {}", md.len(), out_path.display()));
+            } else {
+                write_stdout_line(&md);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Space { path, page, gap, apply } => {
+            let report = PbirReport::load(&path)?;
+            let out = lineage_docs::space_page_visuals(&report, &page, gap, !apply)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::BookmarkSwitch { path, page, visual_a, visual_b, label_a, label_b } => {
+            let report = PbirReport::load(&path)?;
+            let out = lineage_docs::create_bookmark_switch(&report, &page, &visual_a, &visual_b, &label_a, &label_b)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Blueprint { action } => {
+            match action {
+                BlueprintCmd::Save { path, page, name, output, visuals } => {
+                    let report = PbirReport::load(&path)?;
+                    let vopt = if visuals.is_empty() { None } else { Some(visuals.as_slice()) };
+                    let saved = lineage_docs::save_blueprint(&report, &page, vopt, &name, &output)?;
+                    println!("{}", serde_json::json!({ "saved": saved }));
+                }
+                BlueprintCmd::Apply { path, page, blueprint } => {
+                    let report = PbirReport::load(&path)?;
+                    let created = lineage_docs::apply_blueprint(&report, &page, &blueprint)?;
+                    println!("{}", serde_json::json!({ "created": created }));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::DirectLake { path } => {
+            let report = PbirReport::load(&path)?;
+            let md = report
+                .semantic_model_dir
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Sibling SemanticModel directory required"))?;
+            let model = TmdlModel::load(md)?;
+            let res = enterprise::analyze_direct_lake_readiness(&model);
+            write_stdout_line(&serde_json::to_string_pretty(&res)?);
+            Ok(if res.ready { ExitCode::SUCCESS } else { ExitCode::from(1) })
+        }
+        Cmd::FleetAudit { workspace_dir } => {
+            let res = enterprise::audit_fleet(&workspace_dir)?;
+            write_stdout_line(&serde_json::to_string_pretty(&res)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::WarehouseDrift { path, schema_json } => {
+            let report = PbirReport::load(&path)?;
+            let md = report
+                .semantic_model_dir
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Sibling SemanticModel directory required"))?;
+            let model = TmdlModel::load(md)?;
+            let (txt, _) = read_user_file_safe(&schema_json, MAX_TEXT_FILE_BYTES)?;
+            let wh: Vec<enterprise::WarehouseTableSchema> = serde_json::from_str(&txt)?;
+            let res = enterprise::check_warehouse_drift(&model, &wh);
+            write_stdout_line(&serde_json::to_string_pretty(&res)?);
+            Ok(if res.error_count == 0 { ExitCode::SUCCESS } else { ExitCode::from(1) })
+        }
+        Cmd::Reconcile { spec_json } => {
+            let res = enterprise::evaluate_reconciliation(&spec_json)?;
+            write_stdout_line(&serde_json::to_string_pretty(&res)?);
+            Ok(if res.passed { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         Cmd::Schema { query, url, offline } => {
             let mut reg = SchemaRegistry::new(offline)?;
