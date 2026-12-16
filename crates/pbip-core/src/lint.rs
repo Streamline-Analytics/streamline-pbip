@@ -189,22 +189,48 @@ pub async fn validate_report_with_registry(
         });
     }
 
-    // 2. Microsoft official $schema validation
+    // 2. Microsoft official $schema validation (with automatic minor-version fallback)
     let mut schema_validated = 0usize;
     let mut schema_skipped = 0usize;
     if opts.check_schema {
         if let Some(reg) = registry.as_deref_mut() {
             reg.set_offline(opts.offline);
             let mut warned_urls: HashSet<String> = HashSet::new();
+            let mut fallback_noted_urls: HashSet<String> = HashSet::new();
             for jf in &report.all_json_files {
                 if let Some(surl) = &jf.schema_url {
-                    match reg.validate(surl, &jf.value).await {
-                        Ok(errs) => {
+                    match reg.validate_with_fallback(surl, &jf.value).await {
+                        Ok(outcome) => {
                             schema_validated += 1;
-                            for err in errs {
+                            let used_fallback = outcome.fallback_url.is_some();
+                            if let Some(fb) = &outcome.fallback_url {
+                                if fallback_noted_urls.insert(surl.clone()) {
+                                    diags.push(Diagnostic {
+                                        code: "SCHEMA_FALLBACK".into(),
+                                        severity: Severity::Info,
+                                        file: jf.rel_path.clone(),
+                                        line: None,
+                                        json_pointer: None,
+                                        message: format!(
+                                            "Microsoft CDN has not published {surl}; validated against latest published {fb}"
+                                        ),
+                                    });
+                                }
+                            }
+                            for err in outcome.errors {
+                                let is_fallback_extra_prop = used_fallback
+                                    && err.message.contains("Additional properties are not allowed");
                                 diags.push(Diagnostic {
-                                    code: "SCHEMA_ERROR".into(),
-                                    severity: Severity::Error,
+                                    code: if is_fallback_extra_prop {
+                                        "SCHEMA_FALLBACK_EXTRA_PROP".into()
+                                    } else {
+                                        "SCHEMA_ERROR".into()
+                                    },
+                                    severity: if is_fallback_extra_prop {
+                                        Severity::Warning
+                                    } else {
+                                        Severity::Error
+                                    },
                                     file: jf.rel_path.clone(),
                                     line: None,
                                     json_pointer: if err.instance_path.is_empty() {
@@ -929,6 +955,22 @@ fn check_textbox_consistency(vis: &VisualInfo, diags: &mut Vec<Diagnostic>) {
         if lhs.is_empty() || lhs.chars().count() > 55 || rhs.trim().is_empty() {
             continue;
         }
+        let clean_label = lhs
+            .trim()
+            .trim_start_matches(['•', '-', '*'])
+            .trim();
+        if let Some(repeated) = detect_duplicate_label_prefix(clean_label, rhs) {
+            diags.push(Diagnostic {
+                code: "DUPLICATE_LABEL_PREFIX".into(),
+                severity: Severity::Warning,
+                file: vis.file.rel_path.clone(),
+                line: None,
+                json_pointer: Some(format!("/visual/objects/general/0/properties/paragraphs/{idx}")),
+                message: format!(
+                    "Textbox paragraph repeats label prefix '{repeated}: {repeated}:'"
+                ),
+            });
+        }
         let first_non_ws = runs.iter().find(|r| {
             r.get("value")
                 .and_then(|v| v.as_str())
@@ -1149,9 +1191,39 @@ fn check_version_parity(
     }
 }
 
+fn detect_duplicate_label_prefix<'a>(label: &'a str, rhs: &str) -> Option<&'a str> {
+    if label.is_empty() {
+        return None;
+    }
+    let rhs_trim = rhs.trim_start();
+    let (next_lhs, rest) = rhs_trim.split_once(':')?;
+    if next_lhs.trim().eq_ignore_ascii_case(label)
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        Some(label)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_duplicate_label_prefix_without_false_positives() {
+        assert_eq!(
+            detect_duplicate_label_prefix("Finance", " Finance: gl.vw_exec_pl_month"),
+            Some("Finance")
+        );
+        assert_eq!(
+            detect_duplicate_label_prefix("Debtors", " debtors: summary"),
+            Some("Debtors")
+        );
+        // Should not flag URLs or normal colon prose
+        assert_eq!(detect_duplicate_label_prefix("http", " http://example.com"), None);
+        assert_eq!(detect_duplicate_label_prefix("Note", " see Section 1: overview"), None);
+    }
 
     #[test]
     fn validates_pbir_literals_strictly() {

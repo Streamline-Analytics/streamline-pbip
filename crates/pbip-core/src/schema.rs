@@ -22,6 +22,12 @@ pub struct SchemaError {
     pub message: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct SchemaValidationOutcome {
+    pub errors: Vec<SchemaError>,
+    pub fallback_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SchemaDescribeResult {
     pub schema_url: String,
@@ -138,6 +144,7 @@ pub struct SchemaRegistry {
     raw_schemas: HashMap<String, Value>,
     validators: HashMap<String, jsonschema::Validator>,
     missing_urls: HashSet<String>,
+    resolved_fallbacks: HashMap<String, String>,
 }
 
 impl SchemaRegistry {
@@ -177,6 +184,7 @@ impl SchemaRegistry {
             raw_schemas: HashMap::new(),
             validators: HashMap::new(),
             missing_urls: HashSet::new(),
+            resolved_fallbacks: HashMap::new(),
         })
     }
 
@@ -348,36 +356,95 @@ impl SchemaRegistry {
         Ok(root_schema)
     }
 
-    pub async fn validate(&mut self, schema_url: &str, instance: &Value) -> Result<Vec<SchemaError>> {
+    async fn ensure_compiled(&mut self, canonical: &str) -> Result<()> {
+        if self.validators.contains_key(canonical) {
+            return Ok(());
+        }
+        let schema_json = self.preload_schema_graph(canonical).await?;
+        let retriever = PreloadedRetriever {
+            schemas: self.raw_schemas.clone(),
+        };
+        let validator = jsonschema::options()
+            .with_retriever(retriever)
+            .build(&schema_json)
+            .map_err(|e| anyhow!("Failed to compile schema {canonical}: {e}"))?;
+        self.validators.insert(canonical.to_string(), validator);
+        Ok(())
+    }
+
+    pub async fn validate_with_fallback(
+        &mut self,
+        schema_url: &str,
+        instance: &Value,
+    ) -> Result<SchemaValidationOutcome> {
         let url = validate_schema_url(schema_url)?;
         let key = url.as_str().to_string();
 
-        if !self.validators.contains_key(&key) {
-            let schema_json = self.preload_schema_graph(&key).await?;
-            let retriever = PreloadedRetriever {
-                schemas: self.raw_schemas.clone(),
-            };
-            let validator = jsonschema::options()
-                .with_retriever(retriever)
-                .build(&schema_json)
-                .map_err(|e| anyhow!("Failed to compile schema {key}: {e}"))?;
-            self.validators.insert(key.clone(), validator);
-        }
+        let (active_key, fallback_url) = if self.validators.contains_key(&key) {
+            (key.clone(), None)
+        } else if let Some(fb) = self.resolved_fallbacks.get(&key).cloned() {
+            (fb.clone(), Some(fb))
+        } else {
+            match self.ensure_compiled(&key).await {
+                Ok(()) => (key.clone(), None),
+                Err(orig_err) => {
+                    let can_fallback = self.missing_urls.contains(&key) || self.offline;
+                    let mut found: Option<String> = None;
+                    if can_fallback {
+                        for cand in minor_fallback_candidates(&key) {
+                            if self.ensure_compiled(&cand).await.is_ok() {
+                                self.resolved_fallbacks.insert(key.clone(), cand.clone());
+                                found = Some(cand);
+                                break;
+                            }
+                        }
+                    }
+                    match found {
+                        Some(fb) => (fb.clone(), Some(fb)),
+                        None => return Err(orig_err),
+                    }
+                }
+            }
+        };
 
-        let validator = self.validators.get(&key).unwrap();
+        let validator = self.validators.get(&active_key).unwrap();
+        let is_fallback = fallback_url.is_some();
         let errs: Vec<SchemaError> = validator
             .iter_errors(instance)
+            .filter(|e| !(is_fallback && e.instance_path.as_str() == "/$schema"))
             .take(25)
             .map(|e| SchemaError {
                 instance_path: e.instance_path.to_string(),
                 message: e.to_string(),
             })
             .collect();
-        Ok(errs)
+        Ok(SchemaValidationOutcome {
+            errors: errs,
+            fallback_url,
+        })
+    }
+
+    pub async fn validate(&mut self, schema_url: &str, instance: &Value) -> Result<Vec<SchemaError>> {
+        Ok(self.validate_with_fallback(schema_url, instance).await?.errors)
     }
 
     pub async fn describe(&mut self, schema_url: &str, query: Option<&str>) -> Result<SchemaDescribeResult> {
-        let schema = self.get_schema_json(schema_url).await?;
+        let (effective_url, schema) = match self.get_schema_json(schema_url).await {
+            Ok(s) => (schema_url.to_string(), s),
+            Err(orig_err) => {
+                let mut found = None;
+                for cand in minor_fallback_candidates(schema_url) {
+                    if let Ok(s) = self.get_schema_json(&cand).await {
+                        found = Some((cand, s));
+                        break;
+                    }
+                }
+                match found {
+                    Some(pair) => pair,
+                    None => return Err(orig_err),
+                }
+            }
+        };
         let title = schema
             .get("title")
             .and_then(|v| v.as_str())
@@ -427,13 +494,63 @@ impl SchemaRegistry {
         };
 
         Ok(SchemaDescribeResult {
-            schema_url: schema_url.to_string(),
+            schema_url: effective_url,
             query: query.map(|s| s.to_string()),
             title,
             properties,
             matched_definitions: matched,
         })
     }
+}
+
+/// Generate descending same-major minor-version fallback schema URLs when Microsoft Desktop
+/// emits an unpublished minor version (e.g. `visualContainer/2.15.0/schema.json`).
+/// Capped at 24 candidates and re-validated through `validate_schema_url`.
+pub fn minor_fallback_candidates(raw_url: &str) -> Vec<String> {
+    let Ok(url) = validate_schema_url(raw_url) else {
+        return Vec::new();
+    };
+    let path = url.path();
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 3 || *segs.last().unwrap() != "schema.json" {
+        return Vec::new();
+    }
+    let ver_idx = segs.len() - 2;
+    let ver_parts: Vec<&str> = segs[ver_idx].split('.').collect();
+    if ver_parts.len() != 3
+        || !ver_parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Vec::new();
+    }
+    let Ok(major) = ver_parts[0].parse::<u32>() else {
+        return Vec::new();
+    };
+    let Ok(minor) = ver_parts[1].parse::<u32>() else {
+        return Vec::new();
+    };
+    let Ok(patch) = ver_parts[2].parse::<u32>() else {
+        return Vec::new();
+    };
+
+    let prefix = format!("https://{}/{}", ALLOWED_SCHEMA_HOST, segs[..ver_idx].join("/"));
+    let mut out = Vec::new();
+    if patch > 0 {
+        let cand = format!("{prefix}/{major}.{minor}.0/schema.json");
+        if validate_schema_url(&cand).is_ok() {
+            out.push(cand);
+        }
+    }
+    let mut m = minor;
+    while m > 0 && out.len() < 24 {
+        m -= 1;
+        let cand = format!("{prefix}/{major}.{m}.0/schema.json");
+        if validate_schema_url(&cand).is_ok() {
+            out.push(cand);
+        }
+    }
+    out
 }
 
 fn collect_external_refs(val: &Value, out: &mut Vec<String>) {
@@ -497,5 +614,68 @@ mod tests {
         assert!(validate_schema_url("https://developer.microsoft.com/json-schemas/fabric/../secret.json").is_err());
         assert!(validate_schema_url("https://developer.microsoft.com/json-schemas/fabric/%2e%2e/secret.json").is_err());
         assert!(validate_schema_url("https://developer.microsoft.com/json-schemas/fabric/a.json?x=1").is_err());
+    }
+
+    #[test]
+    fn minor_fallback_candidates_descend_same_major() {
+        let cands = minor_fallback_candidates(
+            "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.15.0/schema.json",
+        );
+        assert_eq!(cands.len(), 15);
+        assert_eq!(
+            cands[0],
+            "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.14.0/schema.json"
+        );
+        assert_eq!(
+            cands[14],
+            "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.0.0/schema.json"
+        );
+        // Huge minor numbers are capped at 24 probes
+        let capped = minor_fallback_candidates(
+            "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.9999.0/schema.json",
+        );
+        assert_eq!(capped.len(), 24);
+    }
+
+    #[tokio::test]
+    async fn offline_validation_falls_back_to_cached_published_minor() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback_url = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.7.0/schema.json";
+        let requested_url = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.15.0/schema.json";
+        let schema_doc = json!({
+            "type": "object",
+            "required": ["$schema", "name"],
+            "properties": {
+                "$schema": { "const": fallback_url },
+                "name": { "type": "string" }
+            }
+        });
+        let key = cache_key(fallback_url);
+        std::fs::write(
+            dir.path().join(format!("{key}.json")),
+            serde_json::to_vec(&schema_doc).unwrap(),
+        )
+        .unwrap();
+
+        let mut reg = SchemaRegistry::with_cache_dir(dir.path().to_path_buf(), true).unwrap();
+        let ok = reg
+            .validate_with_fallback(
+                requested_url,
+                &json!({ "$schema": requested_url, "name": "v1" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.fallback_url.as_deref(), Some(fallback_url));
+        assert!(ok.errors.is_empty());
+
+        let bad = reg
+            .validate_with_fallback(
+                requested_url,
+                &json!({ "$schema": requested_url, "name": 123 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.fallback_url.as_deref(), Some(fallback_url));
+        assert_eq!(bad.errors.len(), 1);
     }
 }

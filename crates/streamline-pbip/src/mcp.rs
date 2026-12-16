@@ -376,25 +376,70 @@ fn tool_defs() -> Vec<ToolDef> {
     ]
 }
 
-fn check_workspace_boundary(workspace_root: Option<&Path>, raw_path: &str) -> Result<PathBuf> {
+#[derive(Debug, Clone)]
+struct WorkspaceRoot {
+    orig: PathBuf,
+    canon: PathBuf,
+}
+
+fn check_workspace_boundary(workspace_roots: &[WorkspaceRoot], raw_path: &str) -> Result<PathBuf> {
     let p = Path::new(raw_path);
-    if let Some(root) = workspace_root {
-        confine_path(root, p)
-    } else {
-        Ok(p.to_path_buf())
+    if workspace_roots.is_empty() {
+        return Ok(p.to_path_buf());
     }
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        bail!("Path traversal component '..' rejected: {raw_path:?}");
+    }
+    if p.is_absolute() {
+        for root in workspace_roots {
+            if p == root.orig {
+                return Ok(root.canon.clone());
+            }
+            if let Ok(rel) = p.strip_prefix(&root.orig) {
+                if let Ok(confined) = confine_path(&root.canon, rel) {
+                    return Ok(confined);
+                }
+            }
+            if let Ok(confined) = confine_path(&root.canon, p) {
+                return Ok(confined);
+            }
+        }
+        let allowed: Vec<String> = workspace_roots
+            .iter()
+            .map(|r| r.canon.display().to_string())
+            .collect();
+        bail!(
+            "Path {} is outside allowed workspace roots [{}]",
+            p.display(),
+            allowed.join(", ")
+        );
+    }
+
+    // Relative path: prefer the first root where the confined path already exists, else primary root.
+    let mut first_valid: Option<PathBuf> = None;
+    for root in workspace_roots {
+        if let Ok(confined) = confine_path(&root.canon, p) {
+            if confined.exists() {
+                return Ok(confined);
+            }
+            if first_valid.is_none() {
+                first_valid = Some(confined);
+            }
+        }
+    }
+    first_valid.ok_or_else(|| anyhow::anyhow!("Path {} is outside allowed workspace roots", p.display()))
 }
 
 async fn handle_tool(
     name: &str,
     args: &Value,
-    workspace_root: Option<&Path>,
+    workspace_roots: &[WorkspaceRoot],
     registry: &mut SchemaRegistry,
 ) -> Result<Value> {
     match name {
         "pbip_validate" => {
             let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
-            let path = check_workspace_boundary(workspace_root, raw)?;
+            let path = check_workspace_boundary(workspace_roots, raw)?;
             let report = PbirReport::load(&path)?;
             let (model, model_err) = match report.semantic_model_dir.as_deref() {
                 Some(d) => match TmdlModel::load(d) {
@@ -423,7 +468,7 @@ async fn handle_tool(
         }
         "pbip_inspect" => {
             let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
-            let path = check_workspace_boundary(workspace_root, raw)?;
+            let path = check_workspace_boundary(workspace_roots, raw)?;
             let report = PbirReport::load(&path)?;
             if let Some(page) = args.get("page").and_then(|v| v.as_str()) {
                 let detail = inspect::build_page_detail(&report, page)
@@ -440,7 +485,7 @@ async fn handle_tool(
         }
         "pbip_edit" => {
             let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
-            let path = check_workspace_boundary(workspace_root, raw)?;
+            let path = check_workspace_boundary(workspace_roots, raw)?;
             let op = args.get("operation").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("operation required"))?;
             let report = PbirReport::load(&path)?;
             let page = args.get("page").and_then(|v| v.as_str());
@@ -524,7 +569,7 @@ async fn handle_tool(
         }
         "pbip_layout" => {
             let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
-            let path = check_workspace_boundary(workspace_root, raw)?;
+            let path = check_workspace_boundary(workspace_roots, raw)?;
             let op = args.get("operation").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("operation required"))?;
             let report = PbirReport::load(&path)?;
             let out = match op {
@@ -560,7 +605,7 @@ async fn handle_tool(
         }
         "pbip_release" => {
             let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
-            let path = check_workspace_boundary(workspace_root, raw)?;
+            let path = check_workspace_boundary(workspace_roots, raw)?;
             let version = args.get("version").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("version required"))?;
             let note = args.get("note").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("note required"))?;
             let init = args.get("init_info_page").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -574,7 +619,7 @@ async fn handle_tool(
         }
         "pbip_analyze" => {
             let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
-            let path = check_workspace_boundary(workspace_root, raw)?;
+            let path = check_workspace_boundary(workspace_roots, raw)?;
             let op = args.get("operation").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("operation required"))?;
             let report = PbirReport::load(&path)?;
             let load_model_required = || -> Result<TmdlModel> {
@@ -662,7 +707,7 @@ async fn handle_tool(
         }
         "pbip_enterprise" => {
             let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
-            let path = check_workspace_boundary(workspace_root, raw)?;
+            let path = check_workspace_boundary(workspace_roots, raw)?;
             let op = args.get("operation").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("operation required"))?;
             match op {
                 "direct_lake" => {
@@ -731,11 +776,12 @@ async fn handle_tool(
     }
 }
 
-pub async fn run_mcp_stdio(workspace_root: Option<PathBuf>) -> Result<()> {
-    let canon_ws = match workspace_root {
-        Some(p) => Some(p.canonicalize()?),
-        None => None,
-    };
+pub async fn run_mcp_stdio(workspace_roots: Vec<PathBuf>) -> Result<()> {
+    let mut canon_roots = Vec::with_capacity(workspace_roots.len());
+    for orig in workspace_roots {
+        let canon = orig.canonicalize()?;
+        canon_roots.push(WorkspaceRoot { orig, canon });
+    }
     let tools = tool_defs();
     let mut registry = SchemaRegistry::new(false)?;
     let mut reader = BufReader::new(tokio::io::stdin());
@@ -811,7 +857,7 @@ pub async fn run_mcp_stdio(workspace_root: Option<PathBuf>) -> Result<()> {
             "tools/call" => {
                 let name = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match handle_tool(name, &args, canon_ws.as_deref(), &mut registry).await {
+                match handle_tool(name, &args, &canon_roots, &mut registry).await {
                     Ok(val) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -840,4 +886,35 @@ pub async fn run_mcp_stdio(workspace_root: Option<PathBuf>) -> Result<()> {
         write_mcp_message(&mut stdout, &resp, framing).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeatable_workspace_roots_confine_paths_and_reject_escapes() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let sub_a = dir_a.path().join("repoA");
+        let sub_b = dir_b.path().join("worktreeB");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+
+        let roots = vec![
+            WorkspaceRoot {
+                orig: dir_a.path().to_path_buf(),
+                canon: dir_a.path().canonicalize().unwrap(),
+            },
+            WorkspaceRoot {
+                orig: dir_b.path().to_path_buf(),
+                canon: dir_b.path().canonicalize().unwrap(),
+            },
+        ];
+
+        assert!(check_workspace_boundary(&roots, sub_a.to_str().unwrap()).is_ok());
+        assert!(check_workspace_boundary(&roots, sub_b.to_str().unwrap()).is_ok());
+        assert!(check_workspace_boundary(&roots, "/etc/passwd").is_err());
+        assert!(check_workspace_boundary(&roots, "../etc/passwd").is_err());
+    }
 }

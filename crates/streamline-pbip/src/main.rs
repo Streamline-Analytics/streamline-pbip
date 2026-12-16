@@ -212,9 +212,9 @@ enum Cmd {
     },
     /// Run the compact stdio JSON-RPC 2.0 MCP server
     Mcp {
-        /// Optional workspace directory boundary (rejects paths outside this directory)
-        #[arg(long)]
-        workspace_root: Option<PathBuf>,
+        /// Optional workspace directory boundary (repeatable; rejects paths outside all listed roots)
+        #[arg(long = "workspace-root")]
+        workspace_roots: Vec<PathBuf>,
     },
 }
 
@@ -373,8 +373,8 @@ async fn main() -> ExitCode {
 async fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Mcp { workspace_root } => {
-            mcp::run_mcp_stdio(workspace_root).await?;
+        Cmd::Mcp { workspace_roots } => {
+            mcp::run_mcp_stdio(workspace_roots).await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Validate {
