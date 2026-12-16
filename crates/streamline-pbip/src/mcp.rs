@@ -1,0 +1,644 @@
+use anyhow::{Result, bail};
+use pbip_core::edit;
+use pbip_core::fs_safe::confine_path;
+use pbip_core::inspect;
+use pbip_core::lint::{ValidateOptions, validate_report_with_registry};
+use pbip_core::pbir::{PbirReport, VisualPosition};
+use pbip_core::schema::SchemaRegistry;
+use pbip_core::templates::{DEFAULT_VISUAL_SCHEMA, SUPPORTED_VISUAL_TEMPLATES};
+use pbip_core::tmdl::TmdlModel;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+const MAX_MSG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
+const MAX_HEADER_LINES: usize = 32;
+const SUPPORTED_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Ndjson,
+    ContentLength,
+}
+
+#[derive(Debug, Serialize)]
+struct ToolDef {
+    name: &'static str,
+    description: &'static str,
+    #[serde(rename = "inputSchema")]
+    input_schema: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+fn looks_like_rpc(v: &Value) -> bool {
+    v.as_object().is_some_and(|m| {
+        m.get("jsonrpc").and_then(|x| x.as_str()) == Some("2.0")
+            && (m.contains_key("method") || m.contains_key("result") || m.contains_key("error"))
+    })
+}
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_bytes {
+                reader.consume(take);
+                bail!("Line exceeded max limit of {max_bytes} bytes");
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(total + take);
+        }
+        let len = avail.len();
+        if total + len > max_bytes {
+            reader.consume(len);
+            bail!("Line exceeded max limit of {max_bytes} bytes");
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+        total += len;
+    }
+}
+
+enum ReadOutcome {
+    Eof,
+    Message(Value, Framing),
+    ParseError(String, Framing),
+}
+
+async fn read_mcp_message<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<ReadOutcome> {
+    let mut line_buf = Vec::with_capacity(4096);
+    loop {
+        let n = match read_bounded_line(reader, &mut line_buf, MAX_MSG_BYTES).await {
+            Ok(n) => n,
+            Err(e) => return Ok(ReadOutcome::ParseError(e.to_string(), Framing::Ndjson)),
+        };
+        if n == 0 {
+            return Ok(ReadOutcome::Eof);
+        }
+        let line_lossy = String::from_utf8_lossy(&line_buf);
+        let trimmed = line_lossy.trim().trim_start_matches('\u{FEFF}');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.to_ascii_lowercase().starts_with("content-length:") {
+            let len_str = trimmed.split_once(':').map(|x| x.1.trim()).unwrap_or("");
+            let content_len: usize = match len_str.parse() {
+                Ok(l) => l,
+                Err(_) => {
+                    return Ok(ReadOutcome::ParseError(
+                        format!("Invalid Content-Length: {len_str:?}"),
+                        Framing::ContentLength,
+                    ));
+                }
+            };
+            if content_len > MAX_MSG_BYTES {
+                return Ok(ReadOutcome::ParseError(
+                    format!("Content-Length {content_len} exceeds limit {MAX_MSG_BYTES}"),
+                    Framing::ContentLength,
+                ));
+            }
+            let mut hbuf = Vec::new();
+            let mut header_count = 0usize;
+            loop {
+                header_count += 1;
+                if header_count > MAX_HEADER_LINES {
+                    return Ok(ReadOutcome::ParseError(
+                        format!("Header count exceeded maximum of {MAX_HEADER_LINES}"),
+                        Framing::ContentLength,
+                    ));
+                }
+                let h = match read_bounded_line(reader, &mut hbuf, MAX_HEADER_LINE_BYTES).await {
+                    Ok(h) => h,
+                    Err(e) => return Ok(ReadOutcome::ParseError(e.to_string(), Framing::ContentLength)),
+                };
+                if h == 0 {
+                    return Ok(ReadOutcome::Eof);
+                }
+                if hbuf == b"\r\n" || hbuf == b"\n" {
+                    break;
+                }
+            }
+            if content_len == 0 {
+                continue;
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).await?;
+            let slice = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&body);
+            match serde_json::from_slice::<Value>(slice) {
+                Ok(v) if looks_like_rpc(&v) => return Ok(ReadOutcome::Message(v, Framing::ContentLength)),
+                Ok(_) => {
+                    return Ok(ReadOutcome::ParseError(
+                        "Invalid JSON-RPC 2.0 envelope".into(),
+                        Framing::ContentLength,
+                    ));
+                }
+                Err(e) => {
+                    return Ok(ReadOutcome::ParseError(
+                        format!("JSON parse error: {e}"),
+                        Framing::ContentLength,
+                    ));
+                }
+            }
+        }
+        if trimmed.starts_with('{') {
+            let slice = line_buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&line_buf);
+            match serde_json::from_slice::<Value>(slice) {
+                Ok(v) if looks_like_rpc(&v) => return Ok(ReadOutcome::Message(v, Framing::Ndjson)),
+                Ok(_) => {
+                    return Ok(ReadOutcome::ParseError(
+                        "Invalid JSON-RPC 2.0 envelope".into(),
+                        Framing::Ndjson,
+                    ));
+                }
+                Err(e) => {
+                    return Ok(ReadOutcome::ParseError(
+                        format!("JSON parse error: {e}"),
+                        Framing::Ndjson,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+async fn write_mcp_message<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    msg: &Value,
+    framing: Framing,
+) -> Result<()> {
+    let body = serde_json::to_string(msg)?;
+    match framing {
+        Framing::Ndjson => {
+            writer.write_all(body.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+        }
+        Framing::ContentLength => {
+            let header = format!("Content-Length: {}\r\n\r\n", body.len());
+            writer.write_all(header.as_bytes()).await?;
+            writer.write_all(body.as_bytes()).await?;
+        }
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+fn tool_defs() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "pbip_validate",
+            description: "Validate a Power BI PBIP/PBIR report + sibling TMDL semantic model: official Microsoft $schema validation, cross-layer --fields check, TMDL syntax, Desktop-trap linter (z-order occlusion, overlaps, unquoted literals, stale bookmarks, textbox drift), and .pbip-contract.toml invariants.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .pbip file, *.Report folder, or parent directory" },
+                    "check_schema": { "type": "boolean", "default": true },
+                    "check_fields": { "type": "boolean", "default": true },
+                    "check_layout": { "type": "boolean", "default": true },
+                    "offline": { "type": "boolean", "default": false }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDef {
+            name: "pbip_inspect",
+            description: "Inspect a PBIP report in compact structured JSON: overview of pages/visuals/TMDL, or detailed visuals + coordinates + bound fields for one page.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .pbip, *.Report, or parent folder" },
+                    "page": { "type": "string", "description": "Optional page ID or displayName for per-visual breakdown" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDef {
+            name: "pbip_edit",
+            description: "Safely edit a PBIP report atomically (preserving CRLF/BOM): set title, style (bg/border/radius), textbox text, page solid background, create/rename page, create visual from 15 core templates, or role-aware hex recolour.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "operation": {
+                        "type": "string",
+                        "enum": ["set_title", "set_style", "set_textbox", "set_page_bg", "create_page", "rename_page", "create_visual", "recolour"]
+                    },
+                    "page": { "type": "string" },
+                    "visual": { "type": "string" },
+                    "title": { "type": "string" },
+                    "show": { "type": "boolean", "default": true },
+                    "bg_hex": { "type": "string" },
+                    "transparency": { "type": "number", "default": 0.0 },
+                    "border_hex": { "type": "string" },
+                    "border_radius": { "type": "number" },
+                    "body": { "type": "string" },
+                    "bold_colon_prefix": { "type": "boolean", "default": false },
+                    "new_name": { "type": "string" },
+                    "visual_type": { "type": "string", "enum": SUPPORTED_VISUAL_TEMPLATES },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "z": { "type": "number" },
+                    "width": { "type": "number" },
+                    "height": { "type": "number" },
+                    "entity": { "type": "string" },
+                    "property": { "type": "string" },
+                    "is_measure": { "type": "boolean", "default": true },
+                    "color_map": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "role_filter": { "type": "string" }
+                },
+                "required": ["path", "operation"]
+            }),
+        },
+        ToolDef {
+            name: "pbip_layout",
+            description: "Move, resize, reorder z-index, or align/distribute visuals on a PBIR page atomically.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "operation": { "type": "string", "enum": ["move_resize", "align"] },
+                    "page": { "type": "string" },
+                    "visual": { "type": "string" },
+                    "visuals": { "type": "array", "items": { "type": "string" } },
+                    "align_mode": { "type": "string", "enum": ["left", "right", "top", "bottom", "distribute_h", "distribute_v"] },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "z": { "type": "number" },
+                    "width": { "type": "number" },
+                    "height": { "type": "number" }
+                },
+                "required": ["path", "operation"]
+            }),
+        },
+        ToolDef {
+            name: "pbip_release",
+            description: "Atomically bump report release version across TMDL Version measure + Report Information Release Notes. Explicitly notifies if no Report Information page exists, and optionally scaffolds a clean default Report Information page (inheriting active theme).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "version": { "type": "string", "description": "Semver string e.g. '1.2.0'" },
+                    "note": { "type": "string", "description": "Concise release note summary" },
+                    "init_info_page": { "type": "boolean", "default": false, "description": "Scaffold default Report Information page if none exists" }
+                },
+                "required": ["path", "version", "note"]
+            }),
+        },
+        ToolDef {
+            name: "pbip_schema",
+            description: "Query valid properties and definitions from Microsoft's official cached PBIR JSON schemas (developer.microsoft.com).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "schema_url": { "type": "string", "description": "Microsoft Fabric PBIR $schema URL (defaults to visualContainer 2.11.0)" },
+                    "query": { "type": "string", "description": "Optional property or definition name filter (e.g. 'title', 'border', 'position')" },
+                    "offline": { "type": "boolean", "default": false }
+                }
+            }),
+        },
+    ]
+}
+
+fn check_workspace_boundary(workspace_root: Option<&Path>, raw_path: &str) -> Result<PathBuf> {
+    let p = Path::new(raw_path);
+    if let Some(root) = workspace_root {
+        confine_path(root, p)
+    } else {
+        Ok(p.to_path_buf())
+    }
+}
+
+async fn handle_tool(
+    name: &str,
+    args: &Value,
+    workspace_root: Option<&Path>,
+    registry: &mut SchemaRegistry,
+) -> Result<Value> {
+    match name {
+        "pbip_validate" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
+            let path = check_workspace_boundary(workspace_root, raw)?;
+            let report = PbirReport::load(&path)?;
+            let (model, model_err) = match report.semantic_model_dir.as_deref() {
+                Some(d) => match TmdlModel::load(d) {
+                    Ok(m) => (Some(m), None),
+                    Err(e) => (None, Some(e.to_string())),
+                },
+                None => (None, None),
+            };
+            let opts = ValidateOptions {
+                check_schema: args.get("check_schema").and_then(|v| v.as_bool()).unwrap_or(true),
+                check_fields: args.get("check_fields").and_then(|v| v.as_bool()).unwrap_or(true),
+                check_layout: args.get("check_layout").and_then(|v| v.as_bool()).unwrap_or(true),
+                check_tmdl: true,
+                check_contracts: true,
+                offline: args.get("offline").and_then(|v| v.as_bool()).unwrap_or(false),
+            };
+            let res = validate_report_with_registry(
+                &report,
+                model.as_ref(),
+                model_err.as_deref(),
+                &opts,
+                Some(registry),
+            )
+            .await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "pbip_inspect" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
+            let path = check_workspace_boundary(workspace_root, raw)?;
+            let report = PbirReport::load(&path)?;
+            if let Some(page) = args.get("page").and_then(|v| v.as_str()) {
+                let detail = inspect::build_page_detail(&report, page)
+                    .ok_or_else(|| anyhow::anyhow!("Page not found: {page:?}"))?;
+                Ok(serde_json::to_value(detail)?)
+            } else {
+                let model = match report.semantic_model_dir.as_deref() {
+                    Some(d) => Some(TmdlModel::load(d)?),
+                    None => None,
+                };
+                let ov = inspect::build_overview(&report, model.as_ref());
+                Ok(serde_json::to_value(ov)?)
+            }
+        }
+        "pbip_edit" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
+            let path = check_workspace_boundary(workspace_root, raw)?;
+            let op = args.get("operation").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("operation required"))?;
+            let report = PbirReport::load(&path)?;
+            let page = args.get("page").and_then(|v| v.as_str());
+            let visual = args.get("visual").and_then(|v| v.as_str());
+            let out = match op {
+                "set_title" => edit::set_visual_title(
+                    &report,
+                    page,
+                    visual.ok_or_else(|| anyhow::anyhow!("visual required"))?,
+                    args.get("title").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("title required"))?,
+                    args.get("show").and_then(|v| v.as_bool()).unwrap_or(true),
+                )?,
+                "set_style" => edit::set_visual_style(
+                    &report,
+                    page,
+                    visual.ok_or_else(|| anyhow::anyhow!("visual required"))?,
+                    args.get("bg_hex").and_then(|v| v.as_str()),
+                    args.get("border_hex").and_then(|v| v.as_str()),
+                    args.get("border_radius").and_then(|v| v.as_f64()),
+                )?,
+                "set_textbox" => edit::set_textbox_text(
+                    &report,
+                    page,
+                    visual.ok_or_else(|| anyhow::anyhow!("visual required"))?,
+                    args.get("body").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("body required"))?,
+                    args.get("bold_colon_prefix").and_then(|v| v.as_bool()).unwrap_or(false),
+                )?,
+                "set_page_bg" => edit::set_page_background(
+                    &report,
+                    page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                    args.get("bg_hex").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("bg_hex required"))?,
+                    args.get("transparency").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                )?,
+                "create_page" => edit::create_page(
+                    &report,
+                    args.get("new_name").or_else(|| args.get("title")).and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("new_name required"))?,
+                    args.get("width").and_then(|v| v.as_f64()).unwrap_or(1280.0),
+                    args.get("height").and_then(|v| v.as_f64()).unwrap_or(720.0),
+                    args.get("bg_hex").and_then(|v| v.as_str()),
+                )?,
+                "rename_page" => edit::rename_page(
+                    &report,
+                    page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                    args.get("new_name").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("new_name required"))?,
+                )?,
+                "create_visual" => edit::create_visual(
+                    &report,
+                    page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                    args.get("visual_type").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("visual_type required"))?,
+                    VisualPosition {
+                        x: args.get("x").and_then(|v| v.as_f64()).unwrap_or(24.0),
+                        y: args.get("y").and_then(|v| v.as_f64()).unwrap_or(96.0),
+                        z: args.get("z").and_then(|v| v.as_f64()).unwrap_or(1000.0),
+                        width: args.get("width").and_then(|v| v.as_f64()).unwrap_or(400.0),
+                        height: args.get("height").and_then(|v| v.as_f64()).unwrap_or(240.0),
+                        tab_order: Some(0),
+                    },
+                    args.get("title").and_then(|v| v.as_str()),
+                    args.get("entity").and_then(|v| v.as_str()),
+                    args.get("property").and_then(|v| v.as_str()),
+                    args.get("is_measure").and_then(|v| v.as_bool()).unwrap_or(true),
+                    args.get("body").and_then(|v| v.as_str()),
+                )?,
+                "recolour" => {
+                    let cmap_obj = args
+                        .get("color_map")
+                        .and_then(|v| v.as_object())
+                        .ok_or_else(|| anyhow::anyhow!("color_map object required"))?;
+                    let mut map = HashMap::new();
+                    for (k, v) in cmap_obj {
+                        let s = v.as_str().ok_or_else(|| {
+                            anyhow::anyhow!("color_map[{k:?}] must be a hex colour string")
+                        })?;
+                        map.insert(k.clone(), s.to_string());
+                    }
+                    edit::recolour_hex(&report, &map, args.get("role_filter").and_then(|v| v.as_str()))?
+                }
+                other => bail!("Unknown pbip_edit operation: {other:?}"),
+            };
+            Ok(serde_json::to_value(out)?)
+        }
+        "pbip_layout" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
+            let path = check_workspace_boundary(workspace_root, raw)?;
+            let op = args.get("operation").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("operation required"))?;
+            let report = PbirReport::load(&path)?;
+            let out = match op {
+                "move_resize" => edit::move_resize_visual(
+                    &report,
+                    args.get("page").and_then(|v| v.as_str()),
+                    args.get("visual").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("visual required"))?,
+                    args.get("x").and_then(|v| v.as_f64()),
+                    args.get("y").and_then(|v| v.as_f64()),
+                    args.get("width").and_then(|v| v.as_f64()),
+                    args.get("height").and_then(|v| v.as_f64()),
+                    args.get("z").and_then(|v| v.as_f64()),
+                )?,
+                "align" => {
+                    let page = args.get("page").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("page required"))?;
+                    let mode = args.get("align_mode").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("align_mode required"))?;
+                    let raw_arr = args
+                        .get("visuals")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| anyhow::anyhow!("visuals array required"))?;
+                    let mut ids = Vec::with_capacity(raw_arr.len());
+                    for item in raw_arr {
+                        let s = item
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("All entries in visuals array must be strings"))?;
+                        ids.push(s.to_string());
+                    }
+                    edit::align_visuals(&report, page, &ids, mode)?
+                }
+                other => bail!("Unknown pbip_layout operation: {other:?}"),
+            };
+            Ok(serde_json::to_value(out)?)
+        }
+        "pbip_release" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
+            let path = check_workspace_boundary(workspace_root, raw)?;
+            let version = args.get("version").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("version required"))?;
+            let note = args.get("note").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("note required"))?;
+            let init = args.get("init_info_page").and_then(|v| v.as_bool()).unwrap_or(false);
+            let report = PbirReport::load(&path)?;
+            let model = match report.semantic_model_dir.as_deref() {
+                Some(d) => Some(TmdlModel::load(d)?),
+                None => None,
+            };
+            let out = edit::bump_release(&report, model.as_ref(), version, note, init)?;
+            Ok(serde_json::to_value(out)?)
+        }
+        "pbip_schema" => {
+            let url = args
+                .get("schema_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or(DEFAULT_VISUAL_SCHEMA);
+            let query = args.get("query").and_then(|v| v.as_str());
+            let offline = args.get("offline").and_then(|v| v.as_bool()).unwrap_or(false);
+            registry.set_offline(offline);
+            let desc = registry.describe(url, query).await?;
+            Ok(serde_json::to_value(desc)?)
+        }
+        other => bail!("Unknown tool: {other}"),
+    }
+}
+
+pub async fn run_mcp_stdio(workspace_root: Option<PathBuf>) -> Result<()> {
+    let canon_ws = match workspace_root {
+        Some(p) => Some(p.canonicalize()?),
+        None => None,
+    };
+    let tools = tool_defs();
+    let mut registry = SchemaRegistry::new(false)?;
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+
+    loop {
+        let (raw, framing) = match read_mcp_message(&mut reader).await? {
+            ReadOutcome::Eof => break,
+            ReadOutcome::ParseError(msg, framing) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": msg }
+                });
+                write_mcp_message(&mut stdout, &err_resp, framing).await?;
+                continue;
+            }
+            ReadOutcome::Message(v, framing) => (v, framing),
+        };
+
+        let req_id_fallback = raw.get("id").cloned();
+        let req: JsonRpcRequest = match serde_json::from_value(raw) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(id) = req_id_fallback {
+                    let err_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32600, "message": format!("Invalid request: {e}") }
+                    });
+                    write_mcp_message(&mut stdout, &err_resp, framing).await?;
+                }
+                continue;
+            }
+        };
+        let Some(id) = req.id else {
+            continue;
+        };
+
+        let resp = match req.method.as_str() {
+            "initialize" => {
+                let requested = req
+                    .params
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("2024-11-05");
+                let negotiated = if SUPPORTED_PROTOCOLS.contains(&requested) {
+                    requested
+                } else {
+                    "2024-11-05"
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": negotiated,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": {
+                            "name": "streamline-pbip",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                })
+            }
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tools }
+            }),
+            "resources/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } }),
+            "prompts/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }),
+            "tools/call" => {
+                let name = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match handle_tool(name, &args, canon_ws.as_deref(), &mut registry).await {
+                    Ok(val) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val)? }],
+                            "isError": false
+                        }
+                    }),
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("Error: {e}") }],
+                            "isError": true
+                        }
+                    }),
+                }
+            }
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {other}") }
+            }),
+        };
+
+        write_mcp_message(&mut stdout, &resp, framing).await?;
+    }
+    Ok(())
+}
