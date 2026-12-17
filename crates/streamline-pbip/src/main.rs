@@ -210,6 +210,12 @@ enum Cmd {
     Reconcile {
         spec_json: PathBuf,
     },
+    /// Keep PBIR action/toggle buttons above overlapping visible visuals in z-order
+    FixZorder {
+        path: PathBuf,
+        #[arg(long)]
+        check_only: bool,
+    },
     /// Run the compact stdio JSON-RPC 2.0 MCP server
     Mcp {
         /// Optional workspace directory boundary (repeatable; rejects paths outside all listed roots)
@@ -707,6 +713,16 @@ async fn run() -> Result<ExitCode> {
             let res = enterprise::evaluate_reconciliation(&spec_json)?;
             write_stdout_line(&serde_json::to_string_pretty(&res)?);
             Ok(if res.passed { ExitCode::SUCCESS } else { ExitCode::from(1) })
+        }
+        Cmd::FixZorder { path, check_only } => {
+            let report = PbirReport::load(&path)?;
+            let res = edit::fix_toggle_zorder(&report, check_only)?;
+            write_stdout_line(&serde_json::to_string_pretty(&res)?);
+            Ok(if check_only && !res.fixes.is_empty() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
         }
         Cmd::Schema { query, url, offline } => {
             let mut reg = SchemaRegistry::new(offline)?;

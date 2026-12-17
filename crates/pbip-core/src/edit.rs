@@ -947,3 +947,94 @@ pub fn bump_release(
         ),
     })
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ZOrderFix {
+    pub file: String,
+    pub page: String,
+    pub visual: String,
+    pub old_z: f64,
+    pub new_z: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ZOrderFixReport {
+    pub check_only: bool,
+    pub fixes: Vec<ZOrderFix>,
+}
+
+fn has_active_visual_link(val: &Value) -> bool {
+    let Some(arr) = val
+        .pointer("/visual/visualContainerObjects/visualLink")
+        .and_then(|v| v.as_array())
+    else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    arr.iter().any(|entry| {
+        let show = entry
+            .pointer("/properties/show/expr/Literal/Value")
+            .and_then(|v| v.as_str());
+        !matches!(show, Some("false"))
+    })
+}
+
+/// Ensure every PBIR action/toggle button (`visualContainerObjects.visualLink`) sits above
+/// every visible non-button visual it overlaps within the same coordinate frame (`parent_group_name`).
+pub fn fix_toggle_zorder(report: &PbirReport, check_only: bool) -> Result<ZOrderFixReport> {
+    let mut fixes = Vec::new();
+
+    for page in &report.pages {
+        let mut last_assigned_z: f64 = 0.0;
+        for vis in &page.visuals {
+            if vis.is_group || vis.is_hidden || !has_active_visual_link(&vis.file.value) {
+                continue;
+            }
+            let mut max_overlap_z: Option<f64> = None;
+            for other in &page.visuals {
+                if other.id == vis.id
+                    || other.is_hidden
+                    || other.is_group
+                    || other.parent_group_name != vis.parent_group_name
+                {
+                    continue;
+                }
+                if has_active_visual_link(&other.file.value) {
+                    continue;
+                }
+                let overlaps = vis.position.x < other.position.x + other.position.width
+                    && other.position.x < vis.position.x + vis.position.width
+                    && vis.position.y < other.position.y + other.position.height
+                    && other.position.y < vis.position.y + vis.position.height;
+                if overlaps {
+                    max_overlap_z = Some(match max_overlap_z {
+                        Some(cur) => cur.max(other.position.z),
+                        None => other.position.z,
+                    });
+                }
+            }
+            if let Some(top) = max_overlap_z {
+                if vis.position.z <= top {
+                    let new_z = (top.max(last_assigned_z) + 10.0).round();
+                    last_assigned_z = new_z;
+                    if !check_only {
+                        let mut val = vis.file.value.clone();
+                        val["position"]["z"] = json!(new_z as i64);
+                        write_json_atomic(&report.root_dir, &vis.file.path, &val, vis.file.meta)?;
+                    }
+                    fixes.push(ZOrderFix {
+                        file: vis.file.rel_path.clone(),
+                        page: page.display_name.clone(),
+                        visual: vis.id.clone(),
+                        old_z: vis.position.z,
+                        new_z,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(ZOrderFixReport { check_only, fixes })
+}

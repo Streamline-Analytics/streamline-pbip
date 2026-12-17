@@ -1,7 +1,7 @@
 use crate::fs_safe::{FileMeta, MAX_TEXT_FILE_BYTES, read_text_confined};
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -157,6 +157,7 @@ impl TmdlModel {
                     .replace('\\', "/");
                 let (text, meta) = read_text_confined(&model_root, &tpath, MAX_TEXT_FILE_BYTES)?;
                 let table = parse_table_tmdl(&text, &tpath, &rel_str, meta, &mut syntax_issues);
+                check_tmdl_precommit_hygiene(&text, &rel_str, &table, &mut syntax_issues);
                 tables.push(table);
             }
         }
@@ -836,6 +837,273 @@ pub fn split_table_dot_col(s: &str) -> Option<(String, String)> {
     Some((unquote_tmdl_name(tb), unquote_tmdl_name(col)))
 }
 
+/// Pre-commit Desktop-frown hygiene rules for TMDL table files:
+/// - `TMDL_DOC_COMMENT_INDENT`: `///` doc comments at >=2 tabs orphan the next object on load
+/// - `TMDL_ORPHAN_PROPERTY`: property lines directly after a blank line inside a property list
+/// - `TMDL_SORT_BY_MISSING`: `sortByColumn` referencing a column absent from this table
+/// - `TMDL_SELECT_COLUMNS_MISSING`: `sourceColumn` missing from M `Table.SelectColumns` list
+/// - `TMDL_STRAY_LINE_COMMENT`: free-standing `//` comments outside 4-tab M blocks
+/// - `TMDL_DUPLICATE_OBJECT`: duplicate column/partition/hierarchy declarations in the same table
+fn check_tmdl_precommit_hygiene(
+    text: &str,
+    rel_file: &str,
+    table: &TmdlTable,
+    issues: &mut Vec<TmdlSyntaxIssue>,
+) {
+    let lines: Vec<&str> = text.lines().collect();
+
+    // 1. Duplicate column/partition/hierarchy names inside the same table
+    let mut seen_cols: HashMap<String, usize> = HashMap::new();
+    for c in &table.columns {
+        let key = c.name.to_ascii_lowercase();
+        if let Some(prev) = seen_cols.insert(key, c.line) {
+            issues.push(TmdlSyntaxIssue {
+                code: "TMDL_DUPLICATE_OBJECT".into(),
+                severity: "error".into(),
+                file: rel_file.into(),
+                line: c.line,
+                message: format!(
+                    "Duplicate column '{}' in table '{}' (first declared at line {})",
+                    c.name, table.name, prev
+                ),
+            });
+        }
+    }
+    let mut seen_parts: HashMap<String, usize> = HashMap::new();
+    for p in &table.partitions {
+        let key = p.name.to_ascii_lowercase();
+        if let Some(prev) = seen_parts.insert(key, p.line) {
+            issues.push(TmdlSyntaxIssue {
+                code: "TMDL_DUPLICATE_OBJECT".into(),
+                severity: "error".into(),
+                file: rel_file.into(),
+                line: p.line,
+                message: format!(
+                    "Duplicate partition '{}' in table '{}' (first declared at line {})",
+                    p.name, table.name, prev
+                ),
+            });
+        }
+    }
+    let mut seen_hiers: HashMap<String, usize> = HashMap::new();
+    for h in &table.hierarchies {
+        let key = h.name.to_ascii_lowercase();
+        if let Some(prev) = seen_hiers.insert(key, h.line) {
+            issues.push(TmdlSyntaxIssue {
+                code: "TMDL_DUPLICATE_OBJECT".into(),
+                severity: "error".into(),
+                file: rel_file.into(),
+                line: h.line,
+                message: format!(
+                    "Duplicate hierarchy '{}' in table '{}' (first declared at line {})",
+                    h.name, table.name, prev
+                ),
+            });
+        }
+    }
+
+    // 2. Line-by-line Desktop-frown indentation & residue checks
+    let mut prev_blank = false;
+    let mut prev_prop: Option<&str> = None;
+    let mut in_m_partition = false;
+    let mut in_fenced_expr = false;
+
+    let declared_cols: HashSet<String> = table
+        .columns
+        .iter()
+        .map(|c| c.name.to_ascii_lowercase())
+        .collect();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let lineno = idx + 1;
+        let trimmed = line.trim();
+
+        if in_fenced_expr {
+            if trimmed == "```" {
+                in_fenced_expr = false;
+                prev_blank = false;
+                prev_prop = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.ends_with("= ```") || trimmed.ends_with("=```") {
+            in_fenced_expr = true;
+            prev_blank = false;
+            prev_prop = None;
+            continue;
+        }
+
+        if line.starts_with("\tpartition ") {
+            in_m_partition = trimmed.contains("= m");
+            prev_blank = false;
+            prev_prop = None;
+            continue;
+        }
+        if line.starts_with('\t') && !line.starts_with("\t\t") && !trimmed.is_empty() {
+            if !line.starts_with("\t///") && !line.starts_with("\tannotation") {
+                in_m_partition = false;
+            }
+        }
+
+        // /// doc comment indentation check (2+ tabs orphans the following object on Desktop load,
+        // EXCEPT 2-tab `///` directly above a `\t\tlevel ` inside a hierarchy)
+        if trimmed.starts_with("///") {
+            let tab_indent = line.bytes().take_while(|b| *b == b'\t').count();
+            let next_is_level = tab_indent == 2
+                && lines[idx + 1..]
+                    .iter()
+                    .find(|l| !l.trim().is_empty() && !l.trim().starts_with("///"))
+                    .is_some_and(|l| l.starts_with("\t\tlevel "));
+            if tab_indent >= 2 && !next_is_level {
+                issues.push(TmdlSyntaxIssue {
+                    code: "TMDL_DOC_COMMENT_INDENT".into(),
+                    severity: "error".into(),
+                    file: rel_file.into(),
+                    line: lineno,
+                    message: format!(
+                        "Doc comment '///' at {} tabs orphans the following object in Power BI Desktop (indent to 1 tab above object header)",
+                        tab_indent
+                    ),
+                });
+            }
+            prev_blank = false;
+            prev_prop = None;
+            continue;
+        }
+
+        // Free-standing // line comment at table/object declaration indent (0 or 1 tab) outside M blocks
+        if trimmed.starts_with("//")
+            && !trimmed.starts_with("///")
+            && !in_m_partition
+            && !line.starts_with("\t\t")
+        {
+            issues.push(TmdlSyntaxIssue {
+                code: "TMDL_STRAY_LINE_COMMENT".into(),
+                severity: "warning".into(),
+                file: rel_file.into(),
+                line: lineno,
+                message: "Free-standing '//' comment outside DAX/M expression block".into(),
+            });
+        }
+
+        // Orphaned property line after a blank line inside a property list (edit residue)
+        if trimmed.is_empty() {
+            prev_blank = true;
+            continue;
+        }
+        if line.starts_with("\t\t") && !line.starts_with("\t\t\t") && trimmed.contains(':') {
+            let prop = trimmed.split(':').next().unwrap_or("").trim();
+            if prev_blank
+                && prev_prop.is_some()
+                && matches!(
+                    prop,
+                    "dataType"
+                        | "isHidden"
+                        | "lineageTag"
+                        | "summarizeBy"
+                        | "sourceColumn"
+                        | "formatString"
+                        | "sortByColumn"
+                )
+            {
+                issues.push(TmdlSyntaxIssue {
+                    code: "TMDL_ORPHAN_PROPERTY".into(),
+                    severity: "error".into(),
+                    file: rel_file.into(),
+                    line: lineno,
+                    message: format!(
+                        "Property '{}' appears after a blank line inside a property list (likely edit residue)",
+                        prop
+                    ),
+                });
+            }
+            // sortByColumn target check (must match a declared model column name in this table)
+            if prop == "sortByColumn" {
+                let target = unquote_tmdl_name(trimmed.split_once(':').map(|x| x.1).unwrap_or(""));
+                let low = target.to_ascii_lowercase();
+                if !low.is_empty() && !declared_cols.contains(&low) {
+                    issues.push(TmdlSyntaxIssue {
+                        code: "TMDL_SORT_BY_MISSING".into(),
+                        severity: "error".into(),
+                        file: rel_file.into(),
+                        line: lineno,
+                        message: format!(
+                            "sortByColumn target '{}' does not exist in table '{}'",
+                            target, table.name
+                        ),
+                    });
+                }
+            }
+            prev_prop = Some(prop);
+            prev_blank = false;
+        } else if !line.starts_with("\t\t") {
+            prev_prop = None;
+            prev_blank = false;
+        }
+    }
+
+    // 3. M partition Table.SelectColumns parity check
+    // Skip when the M query also synthesizes/renames/expands columns after SelectColumns.
+    for p in &table.partitions {
+        if p.kind != "m"
+            || !p.source.contains("Table.SelectColumns")
+            || p.source.contains("Table.AddColumn")
+            || p.source.contains("Table.RenameColumns")
+            || p.source.contains("Table.ExpandTableColumn")
+        {
+            continue;
+        }
+        let Some(start_idx) = p.source.find("Table.SelectColumns") else {
+            continue;
+        };
+        let rest = &p.source[start_idx..];
+        let Some(open_brace) = rest.find('{') else {
+            continue;
+        };
+        let after_open = &rest[open_brace + 1..];
+        let Some(close_brace) = after_open.find('}') else {
+            continue;
+        };
+        let list_blob = &after_open[..close_brace];
+        let mut selected: HashSet<String> = HashSet::new();
+        let mut in_q = false;
+        let mut cur = String::new();
+        for ch in list_blob.chars() {
+            if ch == '"' {
+                if in_q {
+                    if !cur.is_empty() {
+                        selected.insert(cur.clone());
+                        cur.clear();
+                    }
+                    in_q = false;
+                } else {
+                    in_q = true;
+                }
+            } else if in_q {
+                cur.push(ch);
+            }
+        }
+        if !selected.is_empty() {
+            for c in &table.columns {
+                if let Some(ref sc) = c.source_column {
+                    if !selected.contains(sc) {
+                        issues.push(TmdlSyntaxIssue {
+                            code: "TMDL_SELECT_COLUMNS_MISSING".into(),
+                            severity: "error".into(),
+                            file: rel_file.into(),
+                            line: c.line,
+                            message: format!(
+                                "Column '{}' sources '{}' which is missing from M Table.SelectColumns — Fabric refresh will fail",
+                                c.name, sc
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,5 +1124,26 @@ mod tests {
         assert_eq!(tbl.measures.len(), 1);
         assert!(tbl.measures[0].expression.contains("\"Ratio: \""));
         assert!(issues.is_empty(), "issues: {:?}", issues);
+    }
+
+    #[test]
+    fn tmdl_precommit_hygiene_catches_desktop_frown_classes() {
+        let bad = "table Demo\r\n\t\t/// bad 2-tab doc comment\r\n\tcolumn ColA\r\n\t\tdataType: string\r\n\r\n\t\tsourceColumn: missing_col\r\n\t\tsortByColumn: NoSuchCol\r\n\tcolumn ColA\r\n\t\tdataType: string\r\n\t// stray comment\r\n\tpartition Demo = m\r\n\t\tmode: import\r\n\t\tsource =\r\n\t\t\tlet\r\n\t\t\t\tS = Table.SelectColumns(Src, {\"other_col\"})\r\n\t\t\tin\r\n\t\t\t\tS\r\n";
+        let mut issues = Vec::new();
+        let tbl = parse_table_tmdl(
+            bad,
+            Path::new("Demo.tmdl"),
+            "tables/Demo.tmdl",
+            FileMeta::default(),
+            &mut issues,
+        );
+        check_tmdl_precommit_hygiene(bad, "tables/Demo.tmdl", &tbl, &mut issues);
+        let codes: Vec<&str> = issues.iter().map(|i| i.code.as_str()).collect();
+        assert!(codes.contains(&"TMDL_DOC_COMMENT_INDENT"), "got {:?}", codes);
+        assert!(codes.contains(&"TMDL_ORPHAN_PROPERTY"), "got {:?}", codes);
+        assert!(codes.contains(&"TMDL_SORT_BY_MISSING"), "got {:?}", codes);
+        assert!(codes.contains(&"TMDL_DUPLICATE_OBJECT"), "got {:?}", codes);
+        assert!(codes.contains(&"TMDL_STRAY_LINE_COMMENT"), "got {:?}", codes);
+        assert!(codes.contains(&"TMDL_SELECT_COLUMNS_MISSING"), "got {:?}", codes);
     }
 }
