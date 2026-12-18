@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset: streamline-pbip-macos-arm64.tar.gz
           - os: ubuntu-latest
