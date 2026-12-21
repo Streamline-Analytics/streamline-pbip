@@ -1,0 +1,16 @@
+{
+  "bookmark": "2.1.0",
+  "bookmarksMetadata": "1.0.0",
+  "definitionStructure": "3.3.0",
+  "filterConfiguration": "1.3.0",
+  "formattingObjectDefinitions": "1.5.0",
+  "page": "2.1.0",
+  "pagesMetadata": "1.1.0",
+  "report": "3.3.0",
+  "reportExtension": "1.0.0",
+  "semanticQuery": "1.4.0",
+  "versionMetadata": "1.0.0",
+  "visualConfiguration": "2.8.0",
+  "visualContainer": "2.13.0",
+  "visualContainerMobileState": "2.8.0"
+}
