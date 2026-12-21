@@ -552,6 +552,168 @@ enum EditCmd {
         /// JSON value (e.g. true, 14, "\"hello\"", or an object/array)
         value_json: String,
     },
+    /// List visual interactions on a page
+    ListInteractions {
+        path: PathBuf,
+        page: String,
+    },
+    /// Set cross-filter interaction between two visuals on a page (NoFilter | DataFilter | HighlightFilter)
+    SetInteraction {
+        path: PathBuf,
+        #[arg(long)]
+        page: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target: String,
+        /// NoFilter (none) | DataFilter (filter) | HighlightFilter (highlight)
+        #[arg(long = "type")]
+        interaction_type: String,
+    },
+    /// Configure a renderer-valid referenceLabelDetail pair on a new cardVisual
+    SetCardReference {
+        path: PathBuf,
+        visual: String,
+        #[arg(long)]
+        page: Option<String>,
+        /// Selector metadata (e.g. _Measures.Revenue)
+        #[arg(long)]
+        metadata: String,
+        /// Selector id (e.g. ref-1)
+        #[arg(long)]
+        selector_id: String,
+        #[arg(long)]
+        entity: String,
+        #[arg(long)]
+        property: String,
+        /// Bind detailValue as Column instead of Measure
+        #[arg(long)]
+        column: bool,
+        #[arg(long)]
+        font_size: Option<f64>,
+        #[arg(long)]
+        bold: Option<bool>,
+        #[arg(long)]
+        color_entity: Option<String>,
+        #[arg(long)]
+        color_property: Option<String>,
+    },
+    /// Set visual.query.sortDefinition cleanly (without displayName)
+    SetSort {
+        path: PathBuf,
+        visual: String,
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        entity: String,
+        #[arg(long)]
+        property: String,
+        /// Sort by Column instead of Measure
+        #[arg(long)]
+        column: bool,
+        /// Sort ascending instead of descending
+        #[arg(long)]
+        ascending: bool,
+    },
+    /// Strip hard-coded font and/or static colour overrides so the report theme wins
+    ClearOverrides {
+        path: PathBuf,
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        visual: Option<String>,
+        #[arg(long)]
+        fonts: bool,
+        #[arg(long)]
+        colors: bool,
+    },
+    /// Report-only field or table rebind across report, page, or visual (does not modify TMDL)
+    ReplaceField {
+        path: PathBuf,
+        /// Scope: report | page | visual
+        #[arg(long, default_value = "visual")]
+        scope: String,
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        visual: Option<String>,
+        #[arg(long)]
+        old_entity: String,
+        #[arg(long)]
+        old_property: Option<String>,
+        #[arg(long)]
+        new_entity: String,
+        #[arg(long)]
+        new_property: Option<String>,
+    },
+    /// List filters across report, page, or visual
+    ListFilters {
+        path: PathBuf,
+        /// Scope: all | report | page | visual
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        visual: Option<String>,
+    },
+    /// List all bookmarks in the report
+    ListBookmarks {
+        path: PathBuf,
+    },
+    /// Delete a bookmark by id or display name
+    DeleteBookmark {
+        path: PathBuf,
+        bookmark: String,
+    },
+    /// Configure or clear drillthrough pageBinding on a page
+    SetDrillthrough {
+        path: PathBuf,
+        page: String,
+        #[arg(long)]
+        entity: Option<String>,
+        #[arg(long)]
+        property: Option<String>,
+        #[arg(long)]
+        measure: bool,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Configure or revert a Tooltip page
+    SetTooltip {
+        path: PathBuf,
+        page: String,
+        /// Revert from tooltip page to normal page
+        #[arg(long)]
+        disable: bool,
+        #[arg(long)]
+        width: Option<f64>,
+        #[arg(long)]
+        height: Option<f64>,
+    },
+    /// Copy a styled page (and all visuals with fresh IDs) from another PBIP report
+    CopyPageFrom {
+        /// Target PBIP report path
+        path: PathBuf,
+        /// Source PBIP report path
+        #[arg(long)]
+        source_path: PathBuf,
+        /// Source page id or display name
+        #[arg(long)]
+        source_page: String,
+        #[arg(long)]
+        new_name: Option<String>,
+    },
+    /// Rebind definition.pbir datasetReference between byPath and byConnection
+    Rebind {
+        path: PathBuf,
+        #[arg(long)]
+        by_path: Option<String>,
+        #[arg(long)]
+        connection_string: Option<String>,
+        #[arg(long)]
+        semantic_model_id: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -863,6 +1025,114 @@ async fn run() -> Result<ExitCode> {
                     let val: serde_json::Value = serde_json::from_str(&value_json)
                         .unwrap_or_else(|_| serde_json::Value::String(value_json.clone()));
                     edit::set_property(&report, &scope, page.as_deref(), visual.as_deref(), &pointer, val)?
+                }
+                EditCmd::ListInteractions { path, page } => {
+                    let report = PbirReport::load(&path)?;
+                    let list = edit::list_interactions(&report, &page)?;
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                EditCmd::SetInteraction { path, page, source, target, interaction_type } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::set_interaction(&report, &page, &source, &target, &interaction_type)?
+                }
+                EditCmd::SetCardReference {
+                    path,
+                    visual,
+                    page,
+                    metadata,
+                    selector_id,
+                    entity,
+                    property,
+                    column,
+                    font_size,
+                    bold,
+                    color_entity,
+                    color_property,
+                } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::set_card_reference(
+                        &report,
+                        page.as_deref(),
+                        &visual,
+                        &metadata,
+                        &selector_id,
+                        &entity,
+                        &property,
+                        !column,
+                        font_size,
+                        bold,
+                        color_entity.as_deref(),
+                        color_property.as_deref(),
+                    )?
+                }
+                EditCmd::SetSort { path, visual, page, entity, property, column, ascending } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::set_sort(&report, page.as_deref(), &visual, &entity, &property, !column, !ascending)?
+                }
+                EditCmd::ClearOverrides { path, page, visual, fonts, colors } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::clear_overrides(&report, page.as_deref(), visual.as_deref(), fonts, colors)?
+                }
+                EditCmd::ReplaceField {
+                    path,
+                    scope,
+                    page,
+                    visual,
+                    old_entity,
+                    old_property,
+                    new_entity,
+                    new_property,
+                } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::replace_field_refs(
+                        &report,
+                        &scope,
+                        page.as_deref(),
+                        visual.as_deref(),
+                        &old_entity,
+                        old_property.as_deref(),
+                        &new_entity,
+                        new_property.as_deref(),
+                    )?
+                }
+                EditCmd::ListFilters { path, scope, page, visual } => {
+                    let report = PbirReport::load(&path)?;
+                    let list = edit::list_filters(&report, scope.as_deref(), page.as_deref(), visual.as_deref())?;
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                EditCmd::ListBookmarks { path } => {
+                    let report = PbirReport::load(&path)?;
+                    let list = edit::list_bookmarks(&report);
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                EditCmd::DeleteBookmark { path, bookmark } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::delete_bookmark(&report, &bookmark)?
+                }
+                EditCmd::SetDrillthrough { path, page, entity, property, measure, clear } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::set_drillthrough(&report, &page, entity.as_deref(), property.as_deref(), measure, clear)?
+                }
+                EditCmd::SetTooltip { path, page, disable, width, height } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::set_tooltip(&report, &page, !disable, width, height)?
+                }
+                EditCmd::CopyPageFrom { path, source_path, source_page, new_name } => {
+                    let src = PbirReport::load(&source_path)?;
+                    let dst = PbirReport::load(&path)?;
+                    edit::copy_page_between_reports(&src, &source_page, &dst, new_name.as_deref())?
+                }
+                EditCmd::Rebind { path, by_path, connection_string, semantic_model_id } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::rebind_model(
+                        &report,
+                        by_path.as_deref(),
+                        connection_string.as_deref(),
+                        semantic_model_id.as_deref(),
+                    )?
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);

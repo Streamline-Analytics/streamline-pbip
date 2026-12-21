@@ -1061,6 +1061,26 @@ pub fn clone_page(
         .ok_or_else(|| anyhow!("Source page.json is not a JSON object"))?;
     pobj.insert("name".into(), json!(new_page_id));
     pobj.insert("displayName".into(), json!(new_display_name));
+
+    // Pre-allocate fresh IDs for every visual so parentGroupName and visualInteractions stay intact
+    let mut id_map: HashMap<String, String> = HashMap::new();
+    for vis in &src.visuals {
+        let new_vid = generate_pbir_id(&format!("clone-vis:{new_page_id}:{}", vis.id));
+        id_map.insert(vis.id.clone(), new_vid);
+    }
+    if let Some(ints) = pobj.get_mut("visualInteractions").and_then(|v| v.as_array_mut()) {
+        for it in ints.iter_mut() {
+            if let Some(obj) = it.as_object_mut() {
+                for key in ["source", "target"] {
+                    if let Some(old) = obj.get(key).and_then(|v| v.as_str()).map(str::to_string) {
+                        if let Some(mapped) = id_map.get(&old) {
+                            obj.insert(key.into(), json!(mapped));
+                        }
+                    }
+                }
+            }
+        }
+    }
     write_json_atomic(&report.root_dir, &new_page_path, &page_val, src.file.meta)?;
 
     let mut modified = vec![
@@ -1070,13 +1090,6 @@ pub fn clone_page(
             .to_string_lossy()
             .replace('\\', "/"),
     ];
-
-    // Pre-allocate fresh IDs for every visual so parentGroupName links stay intact
-    let mut id_map: HashMap<String, String> = HashMap::new();
-    for vis in &src.visuals {
-        let new_vid = generate_pbir_id(&format!("clone-vis:{new_page_id}:{}", vis.id));
-        id_map.insert(vis.id.clone(), new_vid);
-    }
 
     for vis in &src.visuals {
         let new_vid = &id_map[&vis.id];
@@ -2162,6 +2175,974 @@ pub fn set_property(
     Ok(EditOutcome {
         modified_files: vec![target_rel],
         summary: format!("Set {json_pointer} on {scope_label}"),
+        created_id: None,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VisualInteractionEntry {
+    pub source: String,
+    pub target: String,
+    pub interaction_type: String,
+}
+
+/// List visual cross-filtering interactions (`page.json` `visualInteractions[]`) on a page.
+pub fn list_interactions(report: &PbirReport, page_query: &str) -> Result<Vec<VisualInteractionEntry>> {
+    let page = report
+        .find_page(page_query)
+        .ok_or_else(|| anyhow!("Page not found: {page_query:?}"))?;
+    let mut out = Vec::new();
+    if let Some(arr) = page.file.value.get("visualInteractions").and_then(|v| v.as_array()) {
+        for item in arr {
+            let source = item.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let target = item.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            out.push(VisualInteractionEntry {
+                source,
+                target,
+                interaction_type: itype,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Set (or upsert) cross-filtering interaction between two visuals on a page.
+/// Accepts `NoFilter`/`none`, `DataFilter`/`filter`, or `HighlightFilter`/`highlight`.
+pub fn set_interaction(
+    report: &PbirReport,
+    page_query: &str,
+    source_visual: &str,
+    target_visual: &str,
+    interaction_type: &str,
+) -> Result<EditOutcome> {
+    let page = report
+        .find_page(page_query)
+        .ok_or_else(|| anyhow!("Page not found: {page_query:?}"))?;
+    let src = report
+        .find_visual(Some(&page.id), source_visual)
+        .ok_or_else(|| anyhow!("Source visual not found on '{}': {source_visual:?}", page.display_name))?;
+    let dst = report
+        .find_visual(Some(&page.id), target_visual)
+        .ok_or_else(|| anyhow!("Target visual not found on '{}': {target_visual:?}", page.display_name))?;
+    if src.id == dst.id {
+        bail!("Source and target visual cannot be the same ('{}')", src.id);
+    }
+    let norm_type = match interaction_type.trim().to_ascii_lowercase().as_str() {
+        "nofilter" | "none" | "off" => "NoFilter",
+        "datafilter" | "filter" => "DataFilter",
+        "highlightfilter" | "highlight" => "HighlightFilter",
+        other => bail!("Invalid interaction_type {other:?} (expected NoFilter | DataFilter | HighlightFilter)"),
+    };
+
+    let mut pval = page.file.value.clone();
+    let pobj = pval
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("page.json is not an object"))?;
+    let arr = pobj
+        .entry("visualInteractions")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("page.json visualInteractions is not an array"))?;
+
+    let entry = json!({
+        "source": src.id,
+        "target": dst.id,
+        "type": norm_type
+    });
+    if let Some(pos) = arr.iter().position(|it| {
+        it.get("source").and_then(|v| v.as_str()) == Some(src.id.as_str())
+            && it.get("target").and_then(|v| v.as_str()) == Some(dst.id.as_str())
+    }) {
+        arr[pos] = entry;
+    } else {
+        arr.push(entry);
+    }
+
+    write_json_atomic(&report.root_dir, &page.file.path, &pval, page.file.meta)?;
+    Ok(EditOutcome {
+        modified_files: vec![page.file.rel_path.clone()],
+        summary: format!(
+            "Set interaction {} -> {} = {} on '{}'",
+            src.id, dst.id, norm_type, page.display_name
+        ),
+        created_id: None,
+    })
+}
+
+/// Configure a renderer-valid `referenceLabelDetail` pair on a new `cardVisual`
+/// (writes BOTH required entries for the same selector: `show`+styling AND `detailValue` binding).
+#[allow(clippy::too_many_arguments)]
+pub fn set_card_reference(
+    report: &PbirReport,
+    page_query: Option<&str>,
+    visual_query: &str,
+    selector_metadata: &str,
+    selector_id: &str,
+    detail_entity: &str,
+    detail_property: &str,
+    is_measure: bool,
+    detail_font_size: Option<f64>,
+    detail_bold: Option<bool>,
+    color_entity: Option<&str>,
+    color_property: Option<&str>,
+) -> Result<EditOutcome> {
+    if let Some(fs) = detail_font_size {
+        require_positive_finite(fs, "detail_font_size")?;
+    }
+    let vis = report
+        .find_visual(page_query, visual_query)
+        .ok_or_else(|| anyhow!("Visual not found: {visual_query:?}"))?;
+    if vis.visual_type != "cardVisual" {
+        bail!(
+            "set_card_reference requires a 'cardVisual' (found '{}' on '{}')",
+            vis.visual_type,
+            vis.id
+        );
+    }
+
+    let mut val = vis.file.value.clone();
+    let objs = val
+        .get_mut("visual")
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| anyhow!("visual.json missing visual object"))?
+        .entry("objects")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("visual.objects is not an object"))?;
+    let details = objs
+        .entry("referenceLabelDetail")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("visual.objects.referenceLabelDetail is not an array"))?;
+
+    // Remove any existing entries for this (metadata, id) selector so updates are idempotent
+    details.retain(|e| {
+        !(e.pointer("/selector/metadata").and_then(|v| v.as_str()) == Some(selector_metadata)
+            && e.pointer("/selector/id").and_then(|v| v.as_str()) == Some(selector_id))
+    });
+
+    let selector = json!({
+        "metadata": selector_metadata,
+        "id": selector_id
+    });
+
+    // Entry 1: ON switch + styling
+    let mut style_props = Map::new();
+    style_props.insert("show".into(), json!({ "expr": { "Literal": { "Value": "true" } } }));
+    if let Some(fs) = detail_font_size {
+        style_props.insert(
+            "detailFontSize".into(),
+            json!({ "expr": { "Literal": { "Value": format!("{fs}D") } } }),
+        );
+    }
+    if let Some(bold) = detail_bold {
+        style_props.insert(
+            "detailBold".into(),
+            json!({ "expr": { "Literal": { "Value": if bold { "true" } else { "false" } } } }),
+        );
+    }
+    details.push(json!({
+        "properties": Value::Object(style_props),
+        "selector": selector.clone()
+    }));
+
+    // Entry 2: Data binding (+ optional dynamic color measure)
+    let field_kind = if is_measure { "Measure" } else { "Column" };
+    let mut bind_props = Map::new();
+    bind_props.insert(
+        "detailValue".into(),
+        json!({
+            "expr": {
+                field_kind: {
+                    "Expression": { "SourceRef": { "Entity": detail_entity } },
+                    "Property": detail_property
+                }
+            }
+        }),
+    );
+    if let (Some(ce), Some(cp)) = (color_entity, color_property) {
+        bind_props.insert(
+            "detailFontColor".into(),
+            json!({
+                "solid": {
+                    "color": {
+                        "expr": {
+                            "Measure": {
+                                "Expression": { "SourceRef": { "Entity": ce } },
+                                "Property": cp
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+    }
+    details.push(json!({
+        "properties": Value::Object(bind_props),
+        "selector": selector
+    }));
+
+    write_json_atomic(&report.root_dir, &vis.file.path, &val, vis.file.meta)?;
+    Ok(EditOutcome {
+        modified_files: vec![vis.file.rel_path.clone()],
+        summary: format!(
+            "Set cardVisual referenceLabelDetail ({selector_metadata} / {selector_id}) -> {detail_entity}.{detail_property} on '{}'",
+            vis.id
+        ),
+        created_id: None,
+    })
+}
+
+/// Set `visual.query.sortDefinition` cleanly (guaranteed never to write `displayName` inside `sort[]`).
+pub fn set_sort(
+    report: &PbirReport,
+    page_query: Option<&str>,
+    visual_query: &str,
+    entity: &str,
+    property: &str,
+    is_measure: bool,
+    descending: bool,
+) -> Result<EditOutcome> {
+    let vis = report
+        .find_visual(page_query, visual_query)
+        .ok_or_else(|| anyhow!("Visual not found: {visual_query:?}"))?;
+    let mut val = vis.file.value.clone();
+    let query = val
+        .get_mut("visual")
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| anyhow!("visual.json missing visual object"))?
+        .entry("query")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("visual.query is not an object"))?;
+
+    let field_kind = if is_measure { "Measure" } else { "Column" };
+    let direction = if descending { "Descending" } else { "Ascending" };
+    query.insert(
+        "sortDefinition".into(),
+        json!({
+            "sort": [{
+                "field": {
+                    field_kind: {
+                        "Expression": { "SourceRef": { "Entity": entity } },
+                        "Property": property
+                    }
+                },
+                "direction": direction
+            }],
+            "isDefaultSort": true
+        }),
+    );
+
+    write_json_atomic(&report.root_dir, &vis.file.path, &val, vis.file.meta)?;
+    Ok(EditOutcome {
+        modified_files: vec![vis.file.rel_path.clone()],
+        summary: format!(
+            "Set sort on '{}' -> {entity}.{property} ({direction})",
+            vis.id
+        ),
+        created_id: None,
+    })
+}
+
+fn strip_overrides_recursive(val: &mut Value, clear_fonts: bool, clear_colors: bool, removed: &mut usize) {
+    match val {
+        Value::Object(map) => {
+            let mut drop_keys = Vec::new();
+            for (k, v) in map.iter_mut() {
+                let is_font = matches!(k.as_str(), "fontFamily" | "fontFace");
+                let is_color = is_color_property_key(k)
+                    && (v.pointer("/solid/color/expr/Literal/Value").is_some()
+                        || v.pointer("/expr/Literal/Value")
+                            .and_then(|x| x.as_str())
+                            .is_some_and(|s| s.contains('#'))
+                        || v.as_str().is_some_and(|s| s.starts_with('#')));
+                if (clear_fonts && is_font) || (clear_colors && is_color) {
+                    drop_keys.push(k.clone());
+                } else {
+                    strip_overrides_recursive(v, clear_fonts, clear_colors, removed);
+                }
+            }
+            for k in drop_keys {
+                map.remove(&k);
+                *removed += 1;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                strip_overrides_recursive(item, clear_fonts, clear_colors, removed);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Strip hard-coded font and/or static colour overrides from visual(s) so the report theme takes effect.
+pub fn clear_overrides(
+    report: &PbirReport,
+    page_query: Option<&str>,
+    visual_query: Option<&str>,
+    clear_fonts: bool,
+    clear_colors: bool,
+) -> Result<EditOutcome> {
+    if !clear_fonts && !clear_colors {
+        bail!("Specify at least one of clear_fonts or clear_colors");
+    }
+    let targets: Vec<&crate::pbir::VisualInfo> = if let Some(vq) = visual_query {
+        vec![report
+            .find_visual(page_query, vq)
+            .ok_or_else(|| anyhow!("Visual not found: {vq:?}"))?]
+    } else if let Some(pq) = page_query {
+        let p = report
+            .find_page(pq)
+            .ok_or_else(|| anyhow!("Page not found: {pq:?}"))?;
+        p.visuals.iter().collect()
+    } else {
+        report.pages.iter().flat_map(|p| p.visuals.iter()).collect()
+    };
+
+    let mut modified = Vec::new();
+    let mut total = 0usize;
+    for vis in targets {
+        let mut val = vis.file.value.clone();
+        let mut count = 0usize;
+        if let Some(v) = val.get_mut("visual") {
+            if let Some(o) = v.get_mut("objects") {
+                strip_overrides_recursive(o, clear_fonts, clear_colors, &mut count);
+            }
+            if let Some(o) = v.get_mut("visualContainerObjects") {
+                strip_overrides_recursive(o, clear_fonts, clear_colors, &mut count);
+            }
+        }
+        if count > 0 {
+            write_json_atomic(&report.root_dir, &vis.file.path, &val, vis.file.meta)?;
+            modified.push(vis.file.rel_path.clone());
+            total += count;
+        }
+    }
+
+    Ok(EditOutcome {
+        modified_files: modified.clone(),
+        summary: format!(
+            "Cleared {total} visual override(s) across {} file(s)",
+            modified.len()
+        ),
+        created_id: None,
+    })
+}
+
+fn rewrite_field_refs_recursive(
+    val: &mut Value,
+    old_entity: &str,
+    old_property: Option<&str>,
+    new_entity: &str,
+    new_property: Option<&str>,
+    count: &mut usize,
+) {
+    match val {
+        Value::Object(map) => {
+            // 1. Direct Measure/Column/Hierarchy field nodes: { "Expression": { "SourceRef": { "Entity": ... } }, "Property": ... }
+            let ent_match = map
+                .get("Expression")
+                .and_then(|v| v.pointer("/SourceRef/Entity"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(old_entity));
+            if ent_match {
+                let prop_match = match old_property {
+                    Some(op) => map
+                        .get("Property")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(op)),
+                    None => true,
+                };
+                if prop_match {
+                    if let Some(e) = map
+                        .get_mut("Expression")
+                        .and_then(|v| v.pointer_mut("/SourceRef/Entity"))
+                    {
+                        *e = json!(new_entity);
+                        *count += 1;
+                    }
+                    if let Some(np) = new_property {
+                        if let Some(p) = map.get_mut("Property") {
+                            *p = json!(np);
+                        }
+                    }
+                }
+            }
+
+            // 2. Semantic query From clause: { "Name": "t", "Entity": old_entity, "Type": 0 } (table-only rename)
+            if old_property.is_none()
+                && map.get("Name").is_some()
+                && map.get("Entity").and_then(|v| v.as_str()).is_some_and(|e| e.eq_ignore_ascii_case(old_entity))
+            {
+                map.insert("Entity".into(), json!(new_entity));
+                *count += 1;
+            }
+
+            // 3. queryRef & selector.metadata strings ("Entity.Property")
+            for key in ["queryRef", "metadata"] {
+                if let Some(s) = map.get(key).and_then(|v| v.as_str()).map(str::to_string) {
+                    if let Some((ent, prop)) = s.split_once('.') {
+                        if ent.eq_ignore_ascii_case(old_entity) {
+                            match (old_property, new_property) {
+                                (Some(op), Some(np)) if prop.eq_ignore_ascii_case(op) => {
+                                    map.insert(key.into(), json!(format!("{new_entity}.{np}")));
+                                    *count += 1;
+                                }
+                                (None, None) => {
+                                    map.insert(key.into(), json!(format!("{new_entity}.{prop}")));
+                                    *count += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(op), Some(np)) = (old_property, new_property) {
+                if map
+                    .get("nativeQueryRef")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(op))
+                {
+                    map.insert("nativeQueryRef".into(), json!(np));
+                }
+            }
+
+            for v in map.values_mut() {
+                rewrite_field_refs_recursive(v, old_entity, old_property, new_entity, new_property, count);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                rewrite_field_refs_recursive(item, old_entity, old_property, new_entity, new_property, count);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Report-only field or table reference replacement across `report`, `page`, or `visual` scope
+/// (does NOT edit TMDL — ideal for rebinding cloned visuals/pages from one measure/table to another).
+#[allow(clippy::too_many_arguments)]
+pub fn replace_field_refs(
+    report: &PbirReport,
+    scope: &str,
+    page_query: Option<&str>,
+    visual_query: Option<&str>,
+    old_entity: &str,
+    old_property: Option<&str>,
+    new_entity: &str,
+    new_property: Option<&str>,
+) -> Result<EditOutcome> {
+    if old_property.is_some() != new_property.is_some() {
+        bail!("old_property and new_property must either both be set (field swap) or both omitted (table swap)");
+    }
+
+    let mut targets: Vec<(PathBuf, String, crate::fs_safe::FileMeta, Value)> = Vec::new();
+    match scope {
+        "visual" => {
+            let vq = visual_query.ok_or_else(|| anyhow!("visual required for visual scope"))?;
+            let v = report
+                .find_visual(page_query, vq)
+                .ok_or_else(|| anyhow!("Visual not found: {vq:?}"))?;
+            targets.push((v.file.path.clone(), v.file.rel_path.clone(), v.file.meta, v.file.value.clone()));
+        }
+        "page" => {
+            let pq = page_query.ok_or_else(|| anyhow!("page required for page scope"))?;
+            let p = report
+                .find_page(pq)
+                .ok_or_else(|| anyhow!("Page not found: {pq:?}"))?;
+            targets.push((p.file.path.clone(), p.file.rel_path.clone(), p.file.meta, p.file.value.clone()));
+            for v in &p.visuals {
+                targets.push((v.file.path.clone(), v.file.rel_path.clone(), v.file.meta, v.file.value.clone()));
+            }
+        }
+        "report" => {
+            if let Some(rj) = &report.report_json {
+                targets.push((rj.path.clone(), rj.rel_path.clone(), rj.meta, rj.value.clone()));
+            }
+            for p in &report.pages {
+                targets.push((p.file.path.clone(), p.file.rel_path.clone(), p.file.meta, p.file.value.clone()));
+                for v in &p.visuals {
+                    targets.push((v.file.path.clone(), v.file.rel_path.clone(), v.file.meta, v.file.value.clone()));
+                }
+            }
+        }
+        other => bail!("Invalid scope {other:?} (expected report | page | visual)"),
+    }
+
+    let mut modified = Vec::new();
+    let mut total = 0usize;
+    for (path, rel, meta, mut val) in targets {
+        let mut c = 0usize;
+        rewrite_field_refs_recursive(&mut val, old_entity, old_property, new_entity, new_property, &mut c);
+        if c > 0 {
+            write_json_atomic(&report.root_dir, &path, &val, meta)?;
+            modified.push(rel);
+            total += c;
+        }
+    }
+
+    let label = match (old_property, new_property) {
+        (Some(op), Some(np)) => format!("{old_entity}.{op} -> {new_entity}.{np}"),
+        _ => format!("table {old_entity} -> {new_entity}"),
+    };
+    Ok(EditOutcome {
+        modified_files: modified.clone(),
+        summary: format!(
+            "Replaced {label} ({total} references across {} file(s) in {scope} scope)",
+            modified.len()
+        ),
+        created_id: None,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FilterSummary {
+    pub scope: String,
+    pub location: String,
+    pub index: usize,
+    pub name: String,
+    pub entity: Option<String>,
+    pub property: Option<String>,
+    pub field_kind: Option<String>,
+    pub filter_type: Option<String>,
+    pub hidden: bool,
+    pub locked: bool,
+    pub has_condition: bool,
+}
+
+fn extract_filters_from_val(val: &Value, scope: &str, location: &str, out: &mut Vec<FilterSummary>) {
+    let Some(arr) = val.pointer("/filterConfig/filters").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for (i, f) in arr.iter().enumerate() {
+        let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let (field_kind, entity, property) = if let Some(m) = f.pointer("/field/Measure") {
+            (
+                Some("Measure".to_string()),
+                m.pointer("/Expression/SourceRef/Entity").and_then(|v| v.as_str()).map(str::to_string),
+                m.get("Property").and_then(|v| v.as_str()).map(str::to_string),
+            )
+        } else if let Some(c) = f.pointer("/field/Column") {
+            (
+                Some("Column".to_string()),
+                c.pointer("/Expression/SourceRef/Entity").and_then(|v| v.as_str()).map(str::to_string),
+                c.get("Property").and_then(|v| v.as_str()).map(str::to_string),
+            )
+        } else {
+            (None, None, None)
+        };
+        out.push(FilterSummary {
+            scope: scope.to_string(),
+            location: location.to_string(),
+            index: i,
+            name,
+            entity,
+            property,
+            field_kind,
+            filter_type: f.get("type").and_then(|v| v.as_str()).map(str::to_string),
+            hidden: f.get("isHiddenInViewMode").and_then(|v| v.as_bool()).unwrap_or(false),
+            locked: f.get("isLockedInViewMode").and_then(|v| v.as_bool()).unwrap_or(false),
+            has_condition: f.pointer("/filter/Where").is_some(),
+        });
+    }
+}
+
+/// List filters across the entire report, a single page, or a single visual.
+pub fn list_filters(
+    report: &PbirReport,
+    scope: Option<&str>,
+    page_query: Option<&str>,
+    visual_query: Option<&str>,
+) -> Result<Vec<FilterSummary>> {
+    let mut out = Vec::new();
+    match scope {
+        Some("report") => {
+            if let Some(rj) = &report.report_json {
+                extract_filters_from_val(&rj.value, "report", &rj.rel_path, &mut out);
+            }
+        }
+        Some("page") => {
+            let pq = page_query.ok_or_else(|| anyhow!("page required for page scope"))?;
+            let p = report
+                .find_page(pq)
+                .ok_or_else(|| anyhow!("Page not found: {pq:?}"))?;
+            extract_filters_from_val(&p.file.value, "page", &p.display_name, &mut out);
+        }
+        Some("visual") => {
+            let vq = visual_query.ok_or_else(|| anyhow!("visual required for visual scope"))?;
+            let v = report
+                .find_visual(page_query, vq)
+                .ok_or_else(|| anyhow!("Visual not found: {vq:?}"))?;
+            extract_filters_from_val(&v.file.value, "visual", &format!("{}/{}", v.page_display_name, v.id), &mut out);
+        }
+        None | Some("all") => {
+            if let Some(rj) = &report.report_json {
+                extract_filters_from_val(&rj.value, "report", &rj.rel_path, &mut out);
+            }
+            for p in &report.pages {
+                if page_query.is_some_and(|pq| !p.id.eq_ignore_ascii_case(pq) && !p.display_name.eq_ignore_ascii_case(pq)) {
+                    continue;
+                }
+                extract_filters_from_val(&p.file.value, "page", &p.display_name, &mut out);
+                for v in &p.visuals {
+                    extract_filters_from_val(&v.file.value, "visual", &format!("{}/{}", p.display_name, v.id), &mut out);
+                }
+            }
+        }
+        Some(other) => bail!("Invalid filter scope {other:?} (expected all | report | page | visual)"),
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BookmarkSummary {
+    pub id: String,
+    pub display_name: String,
+    pub active_section: Option<String>,
+    pub visual_count: usize,
+    pub file: String,
+}
+
+/// List all bookmarks in the report.
+pub fn list_bookmarks(report: &PbirReport) -> Vec<BookmarkSummary> {
+    report
+        .bookmarks
+        .iter()
+        .map(|b| BookmarkSummary {
+            id: b.id.clone(),
+            display_name: b.display_name.clone(),
+            active_section: b.active_section.clone(),
+            visual_count: b.referenced_visual_ids.len(),
+            file: b.file.rel_path.clone(),
+        })
+        .collect()
+}
+
+/// Delete a bookmark by ID or display name (removes its `.bookmark.json` and unregisters from `bookmarks.json`).
+pub fn delete_bookmark(report: &PbirReport, bookmark_query: &str) -> Result<EditOutcome> {
+    let bm = report
+        .bookmarks
+        .iter()
+        .find(|b| {
+            b.id.eq_ignore_ascii_case(bookmark_query)
+                || b.display_name.eq_ignore_ascii_case(bookmark_query)
+        })
+        .ok_or_else(|| anyhow!("Bookmark not found: {bookmark_query:?}"))?;
+
+    let bookmarks_dir = report.report_dir.join("definition").join("bookmarks");
+    let safe_file = crate::fs_safe::confine_existing_file(&bookmarks_dir, &bm.file.path)?;
+    std::fs::remove_file(&safe_file)?;
+    let mut modified = vec![bm.file.rel_path.clone()];
+
+    if let Some(meta) = &report.bookmarks_meta {
+        let mut mval = meta.value.clone();
+        if let Some(items) = mval.get_mut("items").and_then(|v| v.as_array_mut()) {
+            items.retain(|it| it.get("name").and_then(|v| v.as_str()) != Some(bm.id.as_str()));
+        }
+        write_json_atomic(&report.root_dir, &meta.path, &mval, meta.meta)?;
+        modified.push(meta.rel_path.clone());
+    }
+
+    Ok(EditOutcome {
+        modified_files: modified,
+        summary: format!("Deleted bookmark '{}' (id={})", bm.display_name, bm.id),
+        created_id: None,
+    })
+}
+
+/// Configure or clear drillthrough binding (`pageBinding.type = "Drillthrough"`) on a page.
+pub fn set_drillthrough(
+    report: &PbirReport,
+    page_query: &str,
+    entity: Option<&str>,
+    property: Option<&str>,
+    is_measure: bool,
+    clear: bool,
+) -> Result<EditOutcome> {
+    let page = report
+        .find_page(page_query)
+        .ok_or_else(|| anyhow!("Page not found: {page_query:?}"))?;
+    let mut pval = page.file.value.clone();
+    let pobj = pval
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("page.json is not an object"))?;
+
+    let summary = if clear {
+        pobj.remove("pageBinding");
+        format!("Cleared drillthrough pageBinding on '{}'", page.display_name)
+    } else {
+        let ent = entity.ok_or_else(|| anyhow!("entity required for set_drillthrough"))?;
+        let prop = property.ok_or_else(|| anyhow!("property required for set_drillthrough"))?;
+        let field_kind = if is_measure { "Measure" } else { "Column" };
+        let bind_name = generate_pbir_id(&format!("drill:{}:{ent}:{prop}", page.id));
+        let param_name = generate_pbir_id(&format!("param:{}:{ent}:{prop}", page.id));
+        pobj.insert(
+            "pageBinding".into(),
+            json!({
+                "name": bind_name,
+                "type": "Drillthrough",
+                "parameters": [{
+                    "name": param_name,
+                    "boundFilter": param_name,
+                    "fieldExpr": {
+                        field_kind: {
+                            "Expression": { "SourceRef": { "Entity": ent } },
+                            "Property": prop
+                        }
+                    }
+                }]
+            }),
+        );
+        format!("Configured drillthrough on '{}' for {ent}.{prop}", page.display_name)
+    };
+
+    write_json_atomic(&report.root_dir, &page.file.path, &pval, page.file.meta)?;
+    Ok(EditOutcome {
+        modified_files: vec![page.file.rel_path.clone()],
+        summary,
+        created_id: None,
+    })
+}
+
+/// Configure (or revert) a page as a Power BI Tooltip page.
+pub fn set_tooltip(
+    report: &PbirReport,
+    page_query: &str,
+    enable: bool,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<EditOutcome> {
+    let page = report
+        .find_page(page_query)
+        .ok_or_else(|| anyhow!("Page not found: {page_query:?}"))?;
+    let mut pval = page.file.value.clone();
+    let pobj = pval
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("page.json is not an object"))?;
+
+    let summary = if enable {
+        let w = width.unwrap_or(320.0);
+        let h = height.unwrap_or(240.0);
+        require_positive_finite(w, "width")?;
+        require_positive_finite(h, "height")?;
+        let bind_name = generate_pbir_id(&format!("tooltip:{}", page.id));
+        pobj.insert("type".into(), json!("Tooltip"));
+        pobj.insert("displayOption".into(), json!("ActualSize"));
+        pobj.insert("visibility".into(), json!("HiddenInViewMode"));
+        pobj.insert("width".into(), json!(w));
+        pobj.insert("height".into(), json!(h));
+        pobj.insert(
+            "pageBinding".into(),
+            json!({
+                "name": bind_name,
+                "type": "Tooltip"
+            }),
+        );
+        format!("Configured '{}' as Tooltip page ({w}x{h}, hidden)", page.display_name)
+    } else {
+        pobj.remove("type");
+        pobj.remove("pageBinding");
+        pobj.remove("visibility");
+        pobj.insert("displayOption".into(), json!("FitToPage"));
+        if let Some(w) = width {
+            require_positive_finite(w, "width")?;
+            pobj.insert("width".into(), json!(w));
+        }
+        if let Some(h) = height {
+            require_positive_finite(h, "height")?;
+            pobj.insert("height".into(), json!(h));
+        }
+        format!("Reverted '{}' from Tooltip page to standard page", page.display_name)
+    };
+
+    write_json_atomic(&report.root_dir, &page.file.path, &pval, page.file.meta)?;
+    Ok(EditOutcome {
+        modified_files: vec![page.file.rel_path.clone()],
+        summary,
+        created_id: None,
+    })
+}
+
+/// Deep-copy a page (and all its visuals with fresh PBIR IDs & remapped `parentGroupName`)
+/// from `source_report` into `target_report`, registering it in `target_report`'s `pages.json`.
+pub fn copy_page_between_reports(
+    source_report: &PbirReport,
+    source_page_query: &str,
+    target_report: &PbirReport,
+    new_display_name: Option<&str>,
+) -> Result<EditOutcome> {
+    let src = source_report
+        .find_page(source_page_query)
+        .ok_or_else(|| anyhow!("Source page not found: {source_page_query:?}"))?;
+    let disp = new_display_name.unwrap_or(&src.display_name);
+    let new_page_id = generate_pbir_id(&format!("copy-page:{}:{disp}", src.id));
+    let pages_dir = target_report.report_dir.join("definition").join("pages");
+    let new_page_dir = pages_dir.join(&new_page_id);
+    let new_page_path = new_page_dir.join("page.json");
+
+    let target_meta = target_report
+        .pages_meta
+        .as_ref()
+        .map(|m| m.meta)
+        .unwrap_or(src.file.meta);
+    let mut page_val = src.file.value.clone();
+    let pobj = page_val
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Source page.json is not a JSON object"))?;
+    pobj.insert("name".into(), json!(new_page_id));
+    pobj.insert("displayName".into(), json!(disp));
+
+    // Pre-allocate fresh visual IDs so parentGroupName and visualInteractions stay consistent
+    let mut id_map: HashMap<String, String> = HashMap::new();
+    for vis in &src.visuals {
+        let new_vid = generate_pbir_id(&format!("copy-vis:{new_page_id}:{}", vis.id));
+        id_map.insert(vis.id.clone(), new_vid);
+    }
+    if let Some(ints) = pobj.get_mut("visualInteractions").and_then(|v| v.as_array_mut()) {
+        for it in ints.iter_mut() {
+            if let Some(obj) = it.as_object_mut() {
+                for key in ["source", "target"] {
+                    if let Some(old) = obj.get(key).and_then(|v| v.as_str()).map(str::to_string) {
+                        if let Some(mapped) = id_map.get(&old) {
+                            obj.insert(key.into(), json!(mapped));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    write_json_atomic(&target_report.root_dir, &new_page_path, &page_val, target_meta)?;
+    let mut modified = vec![
+        new_page_path
+            .strip_prefix(&target_report.root_dir)
+            .unwrap_or(&new_page_path)
+            .to_string_lossy()
+            .replace('\\', "/"),
+    ];
+
+    for vis in &src.visuals {
+        let new_vid = &id_map[&vis.id];
+        let mut vval = vis.file.value.clone();
+        if let Some(obj) = vval.as_object_mut() {
+            obj.insert("name".into(), json!(new_vid));
+            if let Some(pg) = obj.get("parentGroupName").and_then(|v| v.as_str()).map(str::to_string) {
+                if let Some(mapped) = id_map.get(&pg) {
+                    obj.insert("parentGroupName".into(), json!(mapped));
+                }
+            }
+        }
+        let vpath = new_page_dir.join("visuals").join(new_vid).join("visual.json");
+        write_json_atomic(&target_report.root_dir, &vpath, &vval, target_meta)?;
+        modified.push(
+            vpath
+                .strip_prefix(&target_report.root_dir)
+                .unwrap_or(&vpath)
+                .to_string_lossy()
+                .replace('\\', "/"),
+        );
+    }
+
+    let pages_meta_path = pages_dir.join("pages.json");
+    let mut pm_val = target_report
+        .pages_meta
+        .as_ref()
+        .map(|m| m.value.clone())
+        .unwrap_or_else(|| {
+            json!({
+                "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/pagesMetadata/1.1.0/schema.json",
+                "pageOrder": [],
+                "activePageName": new_page_id
+            })
+        });
+    let pm_obj = pm_val
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Target pages.json is not an object"))?;
+    let order = pm_obj
+        .entry("pageOrder")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("Target pages.json pageOrder is not an array"))?;
+    order.push(json!(new_page_id));
+    write_json_atomic(&target_report.root_dir, &pages_meta_path, &pm_val, target_meta)?;
+    modified.push(
+        pages_meta_path
+            .strip_prefix(&target_report.root_dir)
+            .unwrap_or(&pages_meta_path)
+            .to_string_lossy()
+            .replace('\\', "/"),
+    );
+
+    Ok(EditOutcome {
+        modified_files: modified,
+        summary: format!(
+            "Copied page '{}' -> '{}' into {} (id={}, {} visuals)",
+            src.display_name,
+            disp,
+            target_report.report_dir.display(),
+            new_page_id,
+            src.visuals.len()
+        ),
+        created_id: Some(new_page_id),
+    })
+}
+
+/// Atomically rebind `definition.pbir` `datasetReference` between `byPath` (thick local PBIP)
+/// and `byConnection` (published/thin Fabric semantic model).
+pub fn rebind_model(
+    report: &PbirReport,
+    by_path: Option<&str>,
+    connection_string: Option<&str>,
+    semantic_model_id: Option<&str>,
+) -> Result<EditOutcome> {
+    let dp = report
+        .definition_pbir
+        .as_ref()
+        .ok_or_else(|| anyhow!("definition.pbir not found"))?;
+    if by_path.is_some() == connection_string.is_some() {
+        bail!("Specify exactly one of by_path or connection_string");
+    }
+    let mut val = dp.value.clone();
+    let obj = val
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("definition.pbir is not an object"))?;
+
+    let summary = if let Some(rel) = by_path {
+        let clean = rel.trim();
+        if clean.is_empty() {
+            bail!("by_path cannot be empty");
+        }
+        obj.insert(
+            "datasetReference".into(),
+            json!({ "byPath": { "path": clean } }),
+        );
+        format!("Rebound definition.pbir to byPath '{clean}'")
+    } else {
+        let cs = connection_string.unwrap().trim();
+        if cs.is_empty() {
+            bail!("connection_string cannot be empty");
+        }
+        let mut conn = Map::new();
+        conn.insert("connectionString".into(), json!(cs));
+        if let Some(sm_id) = semantic_model_id {
+            conn.insert("pbiModelDatabaseName".into(), json!(sm_id));
+        }
+        obj.insert(
+            "datasetReference".into(),
+            json!({ "byConnection": Value::Object(conn) }),
+        );
+        format!("Rebound definition.pbir to byConnection ({cs})")
+    };
+
+    write_json_atomic(&report.root_dir, &dp.path, &val, dp.meta)?;
+    Ok(EditOutcome {
+        modified_files: vec![dp.rel_path.clone()],
+        summary,
         created_id: None,
     })
 }

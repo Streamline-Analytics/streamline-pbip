@@ -242,7 +242,7 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "pbip_edit",
-            description: "Safely edit a PBIP report atomically (preserving CRLF/BOM): title, style, textbox, page bg, create/rename/clone/delete/configure page, create/clone/move/delete visual, bind/replace/remove visual fields, add/remove filters, filter pane, audit/replace fonts, theme colors, generic JSON Pointer set_property, or role-aware hex recolour.",
+            description: "Safely edit a PBIP report atomically (preserving CRLF/BOM): title, style, textbox, page bg, create/rename/clone/delete/configure/copy page, drillthrough/tooltip, create/clone/move/delete visual, bind/replace visual fields, sort, cardVisual reference labels, visual interactions, clear overrides, list/add/remove filters, filter pane, list/delete bookmarks, audit/replace fonts, theme colors, rebind model, generic JSON Pointer set_property, or role-aware hex recolour.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -251,17 +251,26 @@ fn tool_defs() -> Vec<ToolDef> {
                         "type": "string",
                         "enum": [
                             "set_title", "set_style", "set_textbox", "set_page_bg",
-                            "create_page", "rename_page", "clone_page", "delete_page", "set_page",
-                            "create_visual", "clone_visual", "move_visual", "delete_visual", "bind_field",
-                            "add_filter", "remove_filter", "set_filter_pane",
-                            "audit_fonts", "replace_font", "set_theme_colors", "set_property",
-                            "recolour"
+                            "create_page", "rename_page", "clone_page", "copy_page_from", "delete_page", "set_page",
+                            "set_drillthrough", "set_tooltip",
+                            "create_visual", "clone_visual", "move_visual", "delete_visual",
+                            "bind_field", "replace_field", "set_sort", "set_card_reference",
+                            "list_interactions", "set_interaction", "clear_overrides",
+                            "list_filters", "add_filter", "remove_filter", "set_filter_pane",
+                            "list_bookmarks", "delete_bookmark",
+                            "audit_fonts", "replace_font", "set_theme_colors", "rebind",
+                            "set_property", "recolour"
                         ]
                     },
-                    "scope": { "type": "string", "enum": ["report", "page", "visual"] },
+                    "scope": { "type": "string", "enum": ["all", "report", "page", "visual"] },
                     "page": { "type": "string" },
                     "target_page": { "type": "string" },
+                    "source_path": { "type": "string" },
+                    "source_page": { "type": "string" },
                     "visual": { "type": "string" },
+                    "source_visual": { "type": "string" },
+                    "target_visual": { "type": "string" },
+                    "interaction_type": { "type": "string", "enum": ["NoFilter", "DataFilter", "HighlightFilter"] },
                     "title": { "type": "string" },
                     "show": { "type": "boolean", "default": true },
                     "bg_hex": { "type": "string" },
@@ -284,10 +293,29 @@ fn tool_defs() -> Vec<ToolDef> {
                     "role": { "type": "string" },
                     "entity": { "type": "string" },
                     "property": { "type": "string" },
+                    "old_entity": { "type": "string" },
+                    "old_property": { "type": "string" },
+                    "new_entity": { "type": "string" },
+                    "new_property": { "type": "string" },
                     "is_measure": { "type": "boolean", "default": true },
+                    "descending": { "type": "boolean", "default": true },
                     "display_name": { "type": "string" },
                     "replace_index": { "type": "integer", "minimum": 0 },
                     "remove_index": { "type": "integer", "minimum": 0 },
+                    "selector_metadata": { "type": "string" },
+                    "selector_id": { "type": "string" },
+                    "font_size": { "type": "number" },
+                    "bold": { "type": "boolean" },
+                    "color_entity": { "type": "string" },
+                    "color_property": { "type": "string" },
+                    "clear_fonts": { "type": "boolean", "default": false },
+                    "clear_colors": { "type": "boolean", "default": false },
+                    "clear": { "type": "boolean", "default": false },
+                    "enable": { "type": "boolean", "default": true },
+                    "bookmark": { "type": "string" },
+                    "by_path": { "type": "string" },
+                    "connection_string": { "type": "string" },
+                    "semantic_model_id": { "type": "string" },
                     "values": { "type": "array", "items": { "type": "string" } },
                     "numeric": { "type": "boolean", "default": false },
                     "exclude": { "type": "boolean", "default": false },
@@ -711,6 +739,108 @@ async fn handle_tool(
                     visual,
                     args.get("json_pointer").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("json_pointer required"))?,
                     args.get("value").cloned().ok_or_else(|| anyhow::anyhow!("value required"))?,
+                )?,
+                "list_interactions" => {
+                    let list = edit::list_interactions(
+                        &report,
+                        page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                    )?;
+                    return Ok(serde_json::to_value(list)?);
+                }
+                "set_interaction" => edit::set_interaction(
+                    &report,
+                    page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                    args.get("source_visual").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("source_visual required"))?,
+                    args.get("target_visual").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("target_visual required"))?,
+                    args.get("interaction_type").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("interaction_type required"))?,
+                )?,
+                "set_card_reference" => edit::set_card_reference(
+                    &report,
+                    page,
+                    visual.ok_or_else(|| anyhow::anyhow!("visual required"))?,
+                    args.get("selector_metadata").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("selector_metadata required"))?,
+                    args.get("selector_id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("selector_id required"))?,
+                    args.get("entity").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("entity required"))?,
+                    args.get("property").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("property required"))?,
+                    args.get("is_measure").and_then(|v| v.as_bool()).unwrap_or(true),
+                    args.get("font_size").and_then(|v| v.as_f64()),
+                    args.get("bold").and_then(|v| v.as_bool()),
+                    args.get("color_entity").and_then(|v| v.as_str()),
+                    args.get("color_property").and_then(|v| v.as_str()),
+                )?,
+                "set_sort" => edit::set_sort(
+                    &report,
+                    page,
+                    visual.ok_or_else(|| anyhow::anyhow!("visual required"))?,
+                    args.get("entity").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("entity required"))?,
+                    args.get("property").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("property required"))?,
+                    args.get("is_measure").and_then(|v| v.as_bool()).unwrap_or(true),
+                    args.get("descending").and_then(|v| v.as_bool()).unwrap_or(true),
+                )?,
+                "clear_overrides" => edit::clear_overrides(
+                    &report,
+                    page,
+                    visual,
+                    args.get("clear_fonts").and_then(|v| v.as_bool()).unwrap_or(false),
+                    args.get("clear_colors").and_then(|v| v.as_bool()).unwrap_or(false),
+                )?,
+                "replace_field" => edit::replace_field_refs(
+                    &report,
+                    args.get("scope").and_then(|v| v.as_str()).unwrap_or("visual"),
+                    page,
+                    visual,
+                    args.get("old_entity").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("old_entity required"))?,
+                    args.get("old_property").and_then(|v| v.as_str()),
+                    args.get("new_entity").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("new_entity required"))?,
+                    args.get("new_property").and_then(|v| v.as_str()),
+                )?,
+                "list_filters" => {
+                    let list = edit::list_filters(
+                        &report,
+                        args.get("scope").and_then(|v| v.as_str()),
+                        page,
+                        visual,
+                    )?;
+                    return Ok(serde_json::to_value(list)?);
+                }
+                "list_bookmarks" => {
+                    return Ok(serde_json::to_value(edit::list_bookmarks(&report))?);
+                }
+                "delete_bookmark" => edit::delete_bookmark(
+                    &report,
+                    args.get("bookmark").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("bookmark required"))?,
+                )?,
+                "set_drillthrough" => edit::set_drillthrough(
+                    &report,
+                    page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                    args.get("entity").and_then(|v| v.as_str()),
+                    args.get("property").and_then(|v| v.as_str()),
+                    args.get("is_measure").and_then(|v| v.as_bool()).unwrap_or(false),
+                    args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false),
+                )?,
+                "set_tooltip" => edit::set_tooltip(
+                    &report,
+                    page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                    args.get("enable").and_then(|v| v.as_bool()).unwrap_or(true),
+                    args.get("width").and_then(|v| v.as_f64()),
+                    args.get("height").and_then(|v| v.as_f64()),
+                )?,
+                "copy_page_from" => {
+                    let raw_src = args.get("source_path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("source_path required"))?;
+                    let src_path = check_workspace_boundary(workspace_roots, raw_src)?;
+                    let src_report = PbirReport::load(&src_path)?;
+                    edit::copy_page_between_reports(
+                        &src_report,
+                        args.get("source_page").and_then(|v| v.as_str()).or(page).ok_or_else(|| anyhow::anyhow!("source_page required"))?,
+                        &report,
+                        args.get("new_name").and_then(|v| v.as_str()),
+                    )?
+                }
+                "rebind" => edit::rebind_model(
+                    &report,
+                    args.get("by_path").and_then(|v| v.as_str()),
+                    args.get("connection_string").and_then(|v| v.as_str()),
+                    args.get("semantic_model_id").and_then(|v| v.as_str()),
                 )?,
                 other => bail!("Unknown pbip_edit operation: {other:?}"),
             };

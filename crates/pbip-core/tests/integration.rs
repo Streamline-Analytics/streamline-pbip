@@ -533,3 +533,122 @@ async fn filters_move_visual_fonts_theme_property_and_catalog_flow() {
     let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
     assert_eq!(report.find_visual(Some("Target Page"), "vis001").unwrap().title.as_deref(), Some("Safe Title"));
 }
+
+#[tokio::test]
+async fn interactions_card_ref_sort_overrides_rebind_and_cross_report_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src_pack");
+    let dst_dir = dir.path().join("dst_pack");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+    scaffold_synthetic_pbip(&src_dir);
+    scaffold_synthetic_pbip(&dst_dir);
+
+    // 1. Add a second visual so we can test visualInteractions & card reference labels & sort
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    let vis2 = edit::create_visual(
+        &report,
+        "Executive Summary",
+        "slicer",
+        VisualPosition { x: 400.0, y: 96.0, z: 2000.0, width: 200.0, height: 80.0, tab_order: Some(1) },
+        Some("Filter"),
+        Some("Sales"),
+        Some("Amount"),
+        false,
+        None,
+    )
+    .unwrap();
+    let v2 = vis2.created_id.unwrap();
+
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    edit::set_interaction(&report, "Executive Summary", &v2, "vis001", "none").unwrap();
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    let ints = edit::list_interactions(&report, "Executive Summary").unwrap();
+    assert_eq!(ints.len(), 1);
+    assert_eq!(ints[0].interaction_type, "NoFilter");
+
+    // 2. cardVisual referenceLabelDetail writes BOTH entries (show + detailValue) on same selector
+    edit::set_card_reference(
+        &report,
+        Some("Executive Summary"),
+        "vis001",
+        "Sales.Net Revenue",
+        "ref-1",
+        "Sales",
+        "Net Revenue",
+        true,
+        Some(11.0),
+        Some(true),
+        None,
+        None,
+    )
+    .unwrap();
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    let card = report.find_visual(Some("Executive Summary"), "vis001").unwrap();
+    let rld = card.file.value.pointer("/visual/objects/referenceLabelDetail").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(rld.len(), 2);
+    assert!(rld[0].pointer("/properties/show").is_some());
+    assert!(rld[1].pointer("/properties/detailValue/expr/Measure").is_some());
+
+    // 3. set_sort without displayName + clear_overrides
+    edit::set_sort(&report, Some("Executive Summary"), "vis001", "Sales", "Net Revenue", true, true).unwrap();
+    edit::set_visual_style(&report, Some("Executive Summary"), "vis001", Some("#FFFFFF"), Some("#373A36"), Some(10.0)).unwrap();
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    let cleared = edit::clear_overrides(&report, Some("Executive Summary"), Some("vis001"), false, true).unwrap();
+    assert!(!cleared.modified_files.is_empty());
+
+    // 4. list_filters + list_bookmarks + delete_bookmark
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    edit::add_filter(&report, "page", Some("Executive Summary"), None, "Sales", "Amount", false, &["50".into()], true, false, false, false).unwrap();
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    let flist = edit::list_filters(&report, Some("all"), None, None).unwrap();
+    assert_eq!(flist.len(), 1);
+
+    pbip_core::lineage_docs::create_bookmark_switch(&report, "Executive Summary", "vis001", &v2, "Card", "Slicer").unwrap();
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    let bms = edit::list_bookmarks(&report);
+    assert_eq!(bms.len(), 2);
+    edit::delete_bookmark(&report, &bms[0].id).unwrap();
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    assert_eq!(edit::list_bookmarks(&report).len(), 1);
+
+    // 5. Report-only replace_field_refs (swap measure without touching TMDL)
+    edit::replace_field_refs(&report, "visual", Some("Executive Summary"), Some("vis001"), "Sales", Some("Net Revenue"), "Sales", Some("Version")).unwrap();
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    assert_eq!(
+        report.find_visual(Some("Executive Summary"), "vis001").unwrap().file.value
+            .pointer("/visual/query/queryState/Data/projections/0/queryRef")
+            .and_then(|v| v.as_str()),
+        Some("Sales.Version")
+    );
+
+    // 6. Drillthrough & Tooltip page config
+    edit::create_page(&report, "Detail Drill", 1280.0, 720.0, None).unwrap();
+    edit::create_page(&report, "Card Tooltip", 1280.0, 720.0, None).unwrap();
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    edit::set_drillthrough(&report, "Detail Drill", Some("Sales"), Some("Amount"), false, false).unwrap();
+    edit::set_tooltip(&report, "Card Tooltip", true, Some(320.0), Some(200.0)).unwrap();
+    let report = PbirReport::load(&src_dir.join("Demo.pbip")).unwrap();
+    assert_eq!(report.find_page("Detail Drill").unwrap().file.value.pointer("/pageBinding/type").and_then(|v| v.as_str()), Some("Drillthrough"));
+    assert_eq!(report.find_page("Card Tooltip").unwrap().file.value.get("type").and_then(|v| v.as_str()), Some("Tooltip"));
+    assert_eq!(report.find_page("Card Tooltip").unwrap().width, 320.0);
+
+    // 7. Cross-report copy_page_between_reports (remaps visual IDs + interactions!) + rebind_model
+    let dst_report = PbirReport::load(&dst_dir.join("Demo.pbip")).unwrap();
+    let copied = edit::copy_page_between_reports(&report, "Executive Summary", &dst_report, Some("Copied Exec")).unwrap();
+    let copied_pid = copied.created_id.unwrap();
+    let dst_report = PbirReport::load(&dst_dir.join("Demo.pbip")).unwrap();
+    let cp = dst_report.find_page("Copied Exec").unwrap();
+    assert_eq!(cp.id, copied_pid);
+    assert_eq!(cp.visuals.len(), 2);
+    let cp_ints = edit::list_interactions(&dst_report, "Copied Exec").unwrap();
+    assert_eq!(cp_ints.len(), 1);
+    assert_ne!(cp_ints[0].target, "vis001"); // remapped to fresh cloned ID!
+
+    edit::rebind_model(&dst_report, None, Some("Data Source=powerbi://api.powerbi.com/v1.0/myorg/WS;Initial Catalog=Model"), Some("guid-123")).unwrap();
+    let dst_report = PbirReport::load(&dst_dir.join("Demo.pbip")).unwrap();
+    assert!(dst_report.definition_pbir.as_ref().unwrap().value.pointer("/datasetReference/byConnection/connectionString").is_some());
+    edit::rebind_model(&dst_report, Some("../Demo.SemanticModel"), None, None).unwrap();
+    let dst_report = PbirReport::load(&dst_dir.join("Demo.pbip")).unwrap();
+    assert_eq!(dst_report.definition_pbir.as_ref().unwrap().value.pointer("/datasetReference/byPath/path").and_then(|v| v.as_str()), Some("../Demo.SemanticModel"));
+}
