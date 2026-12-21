@@ -157,8 +157,8 @@ jobs:
           files: release-assets/*
       - name: Publish VSIXs to VS Code Marketplace & Open VSX (Cursor)
         env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
         run: |
           for vsix in release-assets/*.vsix; do
             if [ -n "$VSCE_PAT" ]; then
@@ -179,7 +179,7 @@ jobs:
     steps:
       - name: Update Streamline-Analytics/homebrew-tap Formula
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.HOMEBREW_TAP_TOKEN_ORG }}
           TAG: ${{ github.ref_name }}
         run: |
           if [ -z "$HOMEBREW_TAP_TOKEN" ]; then

@@ -1,0 +1,51 @@
+name: Publish Extensions
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish VSIXs from (e.g. v0.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish-vsix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Download VSIX assets from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p vsix-assets
+          gh release download "$TAG" -R "${{ github.repository }}" -p "*.vsix" -D vsix-assets
+          ls -la vsix-assets
+      - name: Publish VSIXs to VS Code Marketplace & Open VSX (Cursor)
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT || secrets.VSCE_PAT_ORG }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT || secrets.OVSX_PAT_ORG || secrets.OVSX_PAT_ORD }}
+        run: |
+          PUBLISHED_ANY=0
+          for vsix in vsix-assets/*.vsix; do
+            if [ -n "$VSCE_PAT" ]; then
+              echo "Publishing $vsix to VS Code Marketplace..."
+              npx -y @vscode/vsce publish --packagePath "$vsix" -p "$VSCE_PAT"
+              PUBLISHED_ANY=1
+            fi
+            if [ -n "$OVSX_PAT" ]; then
+              echo "Publishing $vsix to Open VSX (Cursor)..."
+              npx -y ovsx create-namespace streamline-analytics -p "$OVSX_PAT" || true
+              npx -y ovsx publish "$vsix" -p "$OVSX_PAT"
+              PUBLISHED_ANY=1
+            fi
+          done
+          if [ "$PUBLISHED_ANY" -eq 0 ]; then
+            echo "::error::Neither VSCE_PAT/VSCE_PAT_ORG nor OVSX_PAT/OVSX_PAT_ORG/OVSX_PAT_ORD is available to this repository (check org secret visibility includes public repos)."
+            exit 1
+          fi
