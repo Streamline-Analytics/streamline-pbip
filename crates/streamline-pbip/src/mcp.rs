@@ -250,15 +250,18 @@ fn tool_defs() -> Vec<ToolDef> {
                     "operation": {
                         "type": "string",
                         "enum": [
-                            "set_title", "set_style", "set_textbox", "set_page_bg",
+                            "set_title", "set_style", "set_textbox", "set_page_bg", "set_page_wallpaper",
                             "create_page", "rename_page", "clone_page", "copy_page_from", "delete_page", "set_page",
                             "set_drillthrough", "set_tooltip",
                             "create_visual", "clone_visual", "move_visual", "delete_visual",
                             "bind_field", "replace_field", "set_sort", "set_card_reference",
                             "list_interactions", "set_interaction", "clear_overrides",
                             "list_filters", "add_filter", "remove_filter", "set_filter_pane",
-                            "list_bookmarks", "delete_bookmark",
-                            "audit_fonts", "replace_font", "set_theme_colors", "rebind",
+                            "list_bookmarks", "create_bookmark", "update_bookmark", "delete_bookmark",
+                            "add_image", "remove_image",
+                            "audit_fonts", "replace_font", "set_theme_colors", "set_theme_fonts", "push_visual_to_theme",
+                            "upsert_extension_measure", "delete_extension_measure",
+                            "upgrade_schemas", "rebind",
                             "set_property", "recolour"
                         ]
                     },
@@ -332,6 +335,19 @@ fn tool_defs() -> Vec<ToolDef> {
                     "bad": { "type": "string" },
                     "json_pointer": { "type": "string" },
                     "value": {},
+                    "image_path": { "type": "string" },
+                    "image_name": { "type": "string" },
+                    "capture_data": { "type": "boolean" },
+                    "capture_display": { "type": "boolean" },
+                    "capture_current_page": { "type": "boolean" },
+                    "hidden_visuals": { "type": "array", "items": { "type": "string" } },
+                    "text_class": { "type": "string" },
+                    "font_face": { "type": "string" },
+                    "color": { "type": "string" },
+                    "expression": { "type": "string" },
+                    "format_string": { "type": "string" },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "schema_overrides": { "type": "object", "additionalProperties": { "type": "string" } },
                     "color_map": { "type": "object", "additionalProperties": { "type": "string" } },
                     "role_filter": { "type": "string" }
                 },
@@ -842,6 +858,87 @@ async fn handle_tool(
                     args.get("connection_string").and_then(|v| v.as_str()),
                     args.get("semantic_model_id").and_then(|v| v.as_str()),
                 )?,
+                "add_image" => {
+                    let raw_img = args.get("image_path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("image_path required"))?;
+                    let img_path = check_workspace_boundary(workspace_roots, raw_img)?;
+                    edit::add_image(&report, &img_path, args.get("image_name").and_then(|v| v.as_str()))?
+                }
+                "remove_image" => edit::remove_image(
+                    &report,
+                    args.get("image_name").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("image_name required"))?,
+                )?,
+                "set_page_wallpaper" => edit::set_page_wallpaper(
+                    &report,
+                    page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                    args.get("bg_hex").and_then(|v| v.as_str()),
+                    args.get("transparency").and_then(|v| v.as_f64()),
+                    args.get("image_name").and_then(|v| v.as_str()),
+                )?,
+                "create_bookmark" => {
+                    let hidden: Vec<String> = args
+                        .get("hidden_visuals")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    edit::create_bookmark(
+                        &report,
+                        args.get("new_name").or_else(|| args.get("title")).and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("new_name required"))?,
+                        page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                        args.get("capture_data").and_then(|v| v.as_bool()).unwrap_or(true),
+                        args.get("capture_display").and_then(|v| v.as_bool()).unwrap_or(true),
+                        args.get("capture_current_page").and_then(|v| v.as_bool()).unwrap_or(true),
+                        &hidden,
+                    )?
+                }
+                "update_bookmark" => edit::update_bookmark(
+                    &report,
+                    args.get("bookmark").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("bookmark required"))?,
+                    args.get("new_name").and_then(|v| v.as_str()),
+                    args.get("capture_data").and_then(|v| v.as_bool()),
+                    args.get("capture_display").and_then(|v| v.as_bool()),
+                    args.get("capture_current_page").and_then(|v| v.as_bool()),
+                )?,
+                "set_theme_fonts" => edit::set_theme_fonts(
+                    &report,
+                    args.get("text_class").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("text_class required"))?,
+                    args.get("font_face").and_then(|v| v.as_str()),
+                    args.get("font_size").and_then(|v| v.as_f64()),
+                    args.get("color").or_else(|| args.get("bg_hex")).and_then(|v| v.as_str()),
+                )?,
+                "push_visual_to_theme" => edit::push_visual_to_theme(
+                    &report,
+                    page,
+                    visual.ok_or_else(|| anyhow::anyhow!("visual required"))?,
+                    args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false),
+                )?,
+                "upsert_extension_measure" => edit::upsert_extension_measure(
+                    &report,
+                    args.get("entity").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("entity required"))?,
+                    args.get("new_name").or_else(|| args.get("property")).and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("new_name (measure name) required"))?,
+                    args.get("expression").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("expression required"))?,
+                    args.get("format_string").and_then(|v| v.as_str()),
+                )?,
+                "delete_extension_measure" => edit::delete_extension_measure(
+                    &report,
+                    args.get("entity").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("entity required"))?,
+                    args.get("new_name").or_else(|| args.get("property")).and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("new_name (measure name) required"))?,
+                )?,
+                "upgrade_schemas" => {
+                    let mut overrides = HashMap::new();
+                    if let Some(obj) = args.get("schema_overrides").and_then(|v| v.as_object()) {
+                        for (k, v) in obj {
+                            if let Some(s) = v.as_str() {
+                                overrides.insert(k.clone(), s.to_string());
+                            }
+                        }
+                    }
+                    let res = edit::upgrade_schemas(
+                        &report,
+                        &overrides,
+                        args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false),
+                    )?;
+                    return Ok(serde_json::to_value(res)?);
+                }
                 other => bail!("Unknown pbip_edit operation: {other:?}"),
             };
             Ok(serde_json::to_value(out)?)

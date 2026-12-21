@@ -3146,3 +3146,827 @@ pub fn rebind_model(
         created_id: None,
     })
 }
+
+const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "svg", "gif", "webp"];
+const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Copy an image file into `StaticResources/RegisteredResources/` and register it in `report.json` `resourcePackages`.
+pub fn add_image(
+    report: &PbirReport,
+    source_image_path: &std::path::Path,
+    asset_name: Option<&str>,
+) -> Result<EditOutcome> {
+    let rj = report
+        .report_json
+        .as_ref()
+        .ok_or_else(|| anyhow!("definition/report.json not found"))?;
+    let meta_fs = std::fs::symlink_metadata(source_image_path)
+        .map_err(|e| anyhow!("Source image not found ({}): {e}", source_image_path.display()))?;
+    if meta_fs.file_type().is_symlink() || !meta_fs.is_file() {
+        bail!("Source image must be a regular file (not symlink): {}", source_image_path.display());
+    }
+    if meta_fs.len() > MAX_IMAGE_BYTES {
+        bail!("Image exceeds 16 MiB limit ({} bytes)", meta_fs.len());
+    }
+
+    let raw_name = match asset_name {
+        Some(n) => n.trim().to_string(),
+        None => source_image_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow!("Cannot determine filename from {}", source_image_path.display()))?
+            .to_string(),
+    };
+    if raw_name.is_empty()
+        || raw_name.contains('/')
+        || raw_name.contains('\\')
+        || raw_name.contains("..")
+    {
+        bail!("Invalid image asset name: {raw_name:?}");
+    }
+    let ext = std::path::Path::new(&raw_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED_IMAGE_EXTS.contains(&ext.as_str()) {
+        bail!(
+            "Unsupported image extension '.{ext}' (allowed: {})",
+            ALLOWED_IMAGE_EXTS.join(", ")
+        );
+    }
+
+    let reg_dir = report.report_dir.join("StaticResources").join("RegisteredResources");
+    std::fs::create_dir_all(&reg_dir)?;
+    let dst = crate::fs_safe::confine_path(&report.root_dir, &reg_dir.join(&raw_name))?;
+    let bytes = std::fs::read(source_image_path)?;
+    std::fs::write(&dst, &bytes)?;
+
+    let mut rval = rj.value.clone();
+    let robj = rval
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("report.json is not an object"))?;
+    let pkgs = robj
+        .entry("resourcePackages")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("report.json resourcePackages is not an array"))?;
+
+    let reg_pkg = if let Some(pos) = pkgs
+        .iter()
+        .position(|p| p.get("type").and_then(|v| v.as_str()) == Some("RegisteredResources"))
+    {
+        &mut pkgs[pos]
+    } else {
+        pkgs.push(json!({
+            "name": "RegisteredResources",
+            "type": "RegisteredResources",
+            "items": []
+        }));
+        pkgs.last_mut().unwrap()
+    };
+    let items = reg_pkg
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("RegisteredResources entry is not an object"))?
+        .entry("items")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("RegisteredResources.items is not an array"))?;
+    let item_entry = json!({
+        "name": raw_name,
+        "path": raw_name,
+        "type": "Image"
+    });
+    if let Some(pos) = items
+        .iter()
+        .position(|i| i.get("name").and_then(|v| v.as_str()) == Some(raw_name.as_str()))
+    {
+        items[pos] = item_entry;
+    } else {
+        items.push(item_entry);
+    }
+
+    write_json_atomic(&report.root_dir, &rj.path, &rval, rj.meta)?;
+    let dst_rel = dst
+        .strip_prefix(&report.root_dir)
+        .unwrap_or(&dst)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok(EditOutcome {
+        modified_files: vec![dst_rel, rj.rel_path.clone()],
+        summary: format!("Registered image '{raw_name}' in StaticResources/RegisteredResources and report.json"),
+        created_id: Some(raw_name),
+    })
+}
+
+/// Remove a registered image from `StaticResources/RegisteredResources/` and `report.json`.
+pub fn remove_image(report: &PbirReport, asset_name: &str) -> Result<EditOutcome> {
+    let rj = report
+        .report_json
+        .as_ref()
+        .ok_or_else(|| anyhow!("definition/report.json not found"))?;
+    let name = asset_name.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        bail!("Invalid image asset name: {asset_name:?}");
+    }
+    let reg_dir = report.report_dir.join("StaticResources").join("RegisteredResources");
+    let mut modified = Vec::new();
+    let img_path = reg_dir.join(name);
+    if img_path.exists() {
+        let safe = crate::fs_safe::confine_existing_file(&reg_dir, &img_path)?;
+        std::fs::remove_file(&safe)?;
+        modified.push(
+            safe.strip_prefix(&report.root_dir)
+                .unwrap_or(&safe)
+                .to_string_lossy()
+                .replace('\\', "/"),
+        );
+    }
+
+    let mut rval = rj.value.clone();
+    let mut removed_entry = false;
+    if let Some(pkgs) = rval.get_mut("resourcePackages").and_then(|v| v.as_array_mut()) {
+        for pkg in pkgs.iter_mut() {
+            if pkg.get("type").and_then(|v| v.as_str()) == Some("RegisteredResources") {
+                if let Some(items) = pkg.get_mut("items").and_then(|v| v.as_array_mut()) {
+                    let before = items.len();
+                    items.retain(|i| {
+                        i.get("name").and_then(|v| v.as_str()) != Some(name)
+                            && i.get("path").and_then(|v| v.as_str()) != Some(name)
+                    });
+                    if items.len() < before {
+                        removed_entry = true;
+                    }
+                }
+            }
+        }
+    }
+    if !removed_entry && modified.is_empty() {
+        bail!("Image resource {name:?} not found on disk or in report.json");
+    }
+    write_json_atomic(&report.root_dir, &rj.path, &rval, rj.meta)?;
+    modified.push(rj.rel_path.clone());
+    Ok(EditOutcome {
+        modified_files: modified,
+        summary: format!("Removed image resource '{name}'"),
+        created_id: None,
+    })
+}
+
+/// Set page wallpaper (`objects.outspace`) solid color and/or registered image.
+pub fn set_page_wallpaper(
+    report: &PbirReport,
+    page_query: &str,
+    bg_hex: Option<&str>,
+    transparency: Option<f64>,
+    image_name: Option<&str>,
+) -> Result<EditOutcome> {
+    let page = report
+        .find_page(page_query)
+        .ok_or_else(|| anyhow!("Page not found: {page_query:?}"))?;
+    if bg_hex.is_none() && image_name.is_none() && transparency.is_none() {
+        bail!("Provide bg_hex, transparency, and/or image_name for set_page_wallpaper");
+    }
+    if let Some(t) = transparency {
+        require_finite(t, "transparency")?;
+        if !(0.0..=100.0).contains(&t) {
+            bail!("transparency must be between 0 and 100");
+        }
+    }
+    let mut pval = page.file.value.clone();
+    let props = pval
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("page.json is not an object"))?
+        .entry("objects")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("page.json objects is not an object"))?
+        .entry("outspace")
+        .or_insert_with(|| json!([{ "properties": {} }]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("page.json objects.outspace is not an array"))?;
+    if props.is_empty() {
+        props.push(json!({ "properties": {} }));
+    }
+    let pmap = props[0]
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("outspace[0] is not an object"))?
+        .entry("properties")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("outspace[0].properties is not an object"))?;
+
+    if let Some(hex) = bg_hex {
+        let c = validate_hex_color(hex)?;
+        pmap.insert(
+            "color".into(),
+            json!({ "solid": { "color": { "expr": { "Literal": { "Value": quote_pbir_literal(&c) } } } } }),
+        );
+    }
+    if let Some(t) = transparency {
+        pmap.insert(
+            "transparency".into(),
+            json!({ "expr": { "Literal": { "Value": format!("{t}D") } } }),
+        );
+    }
+    if let Some(img) = image_name {
+        pmap.insert(
+            "image".into(),
+            json!({
+                "image": {
+                    "name": { "expr": { "Literal": { "Value": quote_pbir_literal(img) } } },
+                    "url": {
+                        "expr": {
+                            "ResourcePackageItem": {
+                                "PackageName": "RegisteredResources",
+                                "PackageType": 1,
+                                "ItemName": img
+                            }
+                        }
+                    },
+                    "scaling": { "expr": { "Literal": { "Value": "'Normal'" } } }
+                }
+            }),
+        );
+    }
+
+    write_json_atomic(&report.root_dir, &page.file.path, &pval, page.file.meta)?;
+    Ok(EditOutcome {
+        modified_files: vec![page.file.rel_path.clone()],
+        summary: format!("Updated wallpaper (outspace) on page '{}'", page.display_name),
+        created_id: None,
+    })
+}
+
+/// Create a standalone bookmark on a page with explicit capture flags (`data`, `display`, `current_page`)
+/// and optional list of visual IDs to mark hidden in this bookmark.
+pub fn create_bookmark(
+    report: &PbirReport,
+    display_name: &str,
+    page_query: &str,
+    capture_data: bool,
+    capture_display: bool,
+    capture_current_page: bool,
+    hidden_visuals: &[String],
+) -> Result<EditOutcome> {
+    let page = report
+        .find_page(page_query)
+        .ok_or_else(|| anyhow!("Page not found: {page_query:?}"))?;
+    let bm_id = generate_pbir_id(&format!("bookmark:{}:{display_name}", page.id));
+    let bookmarks_dir = report.report_dir.join("definition").join("bookmarks");
+    let bm_path = bookmarks_dir.join(format!("{bm_id}.bookmark.json"));
+    let meta = report
+        .bookmarks_meta
+        .as_ref()
+        .map(|m| m.meta)
+        .unwrap_or(page.file.meta);
+
+    let mut vis_containers = Map::new();
+    for vq in hidden_visuals {
+        let vis = report
+            .find_visual(Some(&page.id), vq)
+            .ok_or_else(|| anyhow!("Hidden visual not found on '{}': {vq:?}", page.display_name))?;
+        vis_containers.insert(
+            vis.id.clone(),
+            json!({ "singleVisual": { "display": { "mode": "hidden" } } }),
+        );
+    }
+
+    let mut section = Map::new();
+    if !vis_containers.is_empty() {
+        section.insert("visualContainers".into(), Value::Object(vis_containers));
+    }
+    let mut sections = Map::new();
+    sections.insert(page.id.clone(), Value::Object(section));
+
+    let mut options = Map::new();
+    if !capture_data {
+        options.insert("suppressData".into(), json!(true));
+    }
+    if !capture_display {
+        options.insert("suppressDisplay".into(), json!(true));
+    }
+    if !capture_current_page {
+        options.insert("suppressActiveSection".into(), json!(true));
+    }
+
+    let bm_val = json!({
+        "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/bookmark/2.1.0/schema.json",
+        "displayName": display_name,
+        "name": bm_id,
+        "options": Value::Object(options),
+        "explorationState": {
+            "version": "1.3",
+            "activeSection": page.id,
+            "sections": Value::Object(sections)
+        }
+    });
+    write_json_atomic(&report.root_dir, &bm_path, &bm_val, meta)?;
+
+    let meta_path = bookmarks_dir.join("bookmarks.json");
+    let mut meta_val = report
+        .bookmarks_meta
+        .as_ref()
+        .map(|m| m.value.clone())
+        .unwrap_or_else(|| {
+            json!({
+                "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/bookmarksMetadata/1.0.0/schema.json",
+                "items": []
+            })
+        });
+    let items = meta_val
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("bookmarks.json is not an object"))?
+        .entry("items")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("bookmarks.json items is not an array"))?;
+    items.push(json!({ "name": bm_id }));
+    write_json_atomic(&report.root_dir, &meta_path, &meta_val, meta)?;
+
+    let bm_rel = bm_path
+        .strip_prefix(&report.root_dir)
+        .unwrap_or(&bm_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let meta_rel = meta_path
+        .strip_prefix(&report.root_dir)
+        .unwrap_or(&meta_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok(EditOutcome {
+        modified_files: vec![bm_rel, meta_rel],
+        summary: format!("Created bookmark '{}' (id={bm_id}) on page '{}'", display_name, page.display_name),
+        created_id: Some(bm_id),
+    })
+}
+
+/// Update an existing bookmark's `displayName` and/or capture flags (`data`, `display`, `current_page`).
+pub fn update_bookmark(
+    report: &PbirReport,
+    bookmark_query: &str,
+    new_display_name: Option<&str>,
+    capture_data: Option<bool>,
+    capture_display: Option<bool>,
+    capture_current_page: Option<bool>,
+) -> Result<EditOutcome> {
+    let bm = report
+        .bookmarks
+        .iter()
+        .find(|b| {
+            b.id.eq_ignore_ascii_case(bookmark_query)
+                || b.display_name.eq_ignore_ascii_case(bookmark_query)
+        })
+        .ok_or_else(|| anyhow!("Bookmark not found: {bookmark_query:?}"))?;
+    if new_display_name.is_none()
+        && capture_data.is_none()
+        && capture_display.is_none()
+        && capture_current_page.is_none()
+    {
+        bail!("No bookmark updates provided");
+    }
+
+    let mut val = bm.file.value.clone();
+    let obj = val
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("bookmark JSON is not an object"))?;
+    let mut changes = Vec::new();
+    if let Some(dn) = new_display_name {
+        obj.insert("displayName".into(), json!(dn));
+        changes.push(format!("displayName={dn:?}"));
+    }
+    let opts = obj
+        .entry("options")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("bookmark.options is not an object"))?;
+    for (flag, key, label) in [
+        (capture_data, "suppressData", "data"),
+        (capture_display, "suppressDisplay", "display"),
+        (capture_current_page, "suppressActiveSection", "current_page"),
+    ] {
+        if let Some(cap) = flag {
+            if cap {
+                opts.remove(key);
+            } else {
+                opts.insert(key.into(), json!(true));
+            }
+            changes.push(format!("{label}={cap}"));
+        }
+    }
+
+    write_json_atomic(&report.root_dir, &bm.file.path, &val, bm.file.meta)?;
+    Ok(EditOutcome {
+        modified_files: vec![bm.file.rel_path.clone()],
+        summary: format!("Updated bookmark '{}' ({})", bm.display_name, changes.join(", ")),
+        created_id: None,
+    })
+}
+
+/// Set font face, size, and/or colour for a Power BI theme `textClasses.<level>`
+/// (`callout` | `title` | `header` | `label` | `largeTitle` | `lightLabel`).
+pub fn set_theme_fonts(
+    report: &PbirReport,
+    text_class: &str,
+    font_face: Option<&str>,
+    font_size: Option<f64>,
+    color_hex: Option<&str>,
+) -> Result<EditOutcome> {
+    if font_face.is_none() && font_size.is_none() && color_hex.is_none() {
+        bail!("Provide font_face, font_size, and/or color_hex");
+    }
+    if let Some(sz) = font_size {
+        require_positive_finite(sz, "font_size")?;
+    }
+    let clean_color = match color_hex {
+        Some(h) => Some(validate_hex_color(h)?),
+        None => None,
+    };
+
+    let theme = report
+        .themes
+        .iter()
+        .find(|t| t.rel_path.contains("RegisteredResources"))
+        .or_else(|| report.themes.first())
+        .ok_or_else(|| anyhow!("No theme JSON file found in report StaticResources"))?;
+
+    let mut val = theme.value.clone();
+    let cls = val
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Theme JSON is not an object"))?
+        .entry("textClasses")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Theme textClasses is not an object"))?
+        .entry(text_class.to_string())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Theme textClasses[{text_class:?}] is not an object"))?;
+
+    if let Some(ff) = font_face {
+        cls.insert("fontFace".into(), json!(ff));
+    }
+    if let Some(sz) = font_size {
+        cls.insert("fontSize".into(), json!(sz));
+    }
+    if let Some(c) = clean_color {
+        cls.insert("color".into(), json!(c));
+    }
+
+    write_json_atomic(&report.root_dir, &theme.path, &val, theme.meta)?;
+    Ok(EditOutcome {
+        modified_files: vec![theme.rel_path.clone()],
+        summary: format!("Updated theme textClasses.{text_class} in {}", theme.rel_path),
+        created_id: None,
+    })
+}
+
+fn pbir_prop_to_theme_val(v: &Value) -> Value {
+    if let Some(hex) = v.pointer("/solid/color/expr/Literal/Value").and_then(|x| x.as_str()) {
+        return json!({ "solid": { "color": crate::pbir::unquote_pbir_literal(hex) } });
+    }
+    if let Some(lit) = v.pointer("/expr/Literal/Value").and_then(|x| x.as_str()) {
+        let t = lit.trim();
+        if t == "true" {
+            return json!(true);
+        }
+        if t == "false" {
+            return json!(false);
+        }
+        if let Some(num) = t.strip_suffix('L') {
+            if let Ok(i) = num.parse::<i64>() {
+                return json!(i);
+            }
+        }
+        if let Some(num) = t.strip_suffix('D').or_else(|| t.strip_suffix('M')) {
+            if let Ok(f) = num.parse::<f64>() {
+                return json!(f);
+            }
+        }
+        return json!(crate::pbir::unquote_pbir_literal(t));
+    }
+    v.clone()
+}
+
+/// Promote a visual's `objects` and `visualContainerObjects` formatting into the report's
+/// custom theme JSON under `visualStyles.<visualType>."*"` (supports `dry_run` preview).
+pub fn push_visual_to_theme(
+    report: &PbirReport,
+    page_query: Option<&str>,
+    visual_query: &str,
+    dry_run: bool,
+) -> Result<EditOutcome> {
+    let vis = report
+        .find_visual(page_query, visual_query)
+        .ok_or_else(|| anyhow!("Visual not found: {visual_query:?}"))?;
+    let theme = report
+        .themes
+        .iter()
+        .find(|t| t.rel_path.contains("RegisteredResources"))
+        .or_else(|| report.themes.first())
+        .ok_or_else(|| anyhow!("No theme JSON file found in report StaticResources"))?;
+
+    let mut promoted: Map<String, Value> = Map::new();
+    for section_key in ["objects", "visualContainerObjects"] {
+        if let Some(sec) = vis.file.value.pointer(&format!("/visual/{section_key}")).and_then(|v| v.as_object()) {
+            for (obj_name, arr_val) in sec {
+                // Skip visual-specific data/text bindings (general paragraphs, title text)
+                if obj_name == "general" {
+                    continue;
+                }
+                let Some(arr) = arr_val.as_array() else { continue };
+                let Some(first) = arr.first() else { continue };
+                if first.get("selector").is_some() {
+                    continue;
+                }
+                let Some(props) = first.get("properties").and_then(|v| v.as_object()) else {
+                    continue;
+                };
+                let mut tprops = Map::new();
+                for (pk, pv) in props {
+                    if obj_name == "title" && pk == "text" {
+                        continue;
+                    }
+                    tprops.insert(pk.clone(), pbir_prop_to_theme_val(pv));
+                }
+                if !tprops.is_empty() {
+                    promoted.insert(obj_name.clone(), Value::Array(vec![Value::Object(tprops)]));
+                }
+            }
+        }
+    }
+
+    let keys: Vec<String> = promoted.keys().cloned().collect();
+    if keys.is_empty() {
+        bail!("Visual '{}' has no selector-less visual styling properties to push to theme", vis.id);
+    }
+
+    if dry_run {
+        return Ok(EditOutcome {
+            modified_files: vec![],
+            summary: format!(
+                "Dry-run: would push {} style group(s) ({}) from {} '{}' to theme visualStyles.{}.\"*\"",
+                keys.len(),
+                keys.join(", "),
+                vis.visual_type,
+                vis.id,
+                vis.visual_type
+            ),
+            created_id: None,
+        });
+    }
+
+    let mut tval = theme.value.clone();
+    let star = tval
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Theme JSON is not an object"))?
+        .entry("visualStyles")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Theme visualStyles is not an object"))?
+        .entry(vis.visual_type.clone())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Theme visualStyles[{}] is not an object", vis.visual_type))?
+        .entry("*".to_string())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Theme visualStyles[{}].* is not an object", vis.visual_type))?;
+
+    for (k, v) in promoted {
+        star.insert(k, v);
+    }
+    write_json_atomic(&report.root_dir, &theme.path, &tval, theme.meta)?;
+    Ok(EditOutcome {
+        modified_files: vec![theme.rel_path.clone()],
+        summary: format!(
+            "Pushed {} style group(s) ({}) from '{}' into {} visualStyles.{}.\"*\"",
+            keys.len(),
+            keys.join(", "),
+            vis.id,
+            theme.rel_path,
+            vis.visual_type
+        ),
+        created_id: None,
+    })
+}
+
+/// Create or update a thin-report extension measure in `definition/reportExtensions.json`.
+pub fn upsert_extension_measure(
+    report: &PbirReport,
+    entity: &str,
+    name: &str,
+    expression: &str,
+    format_string: Option<&str>,
+) -> Result<EditOutcome> {
+    let ext_path = report.report_dir.join("definition").join("reportExtensions.json");
+    let (mut val, meta) = if ext_path.exists() {
+        let (text, m) = read_text_confined(&report.root_dir, &ext_path, MAX_TEXT_FILE_BYTES)?;
+        (serde_json::from_str::<Value>(&text)?, m)
+    } else {
+        let m = report.report_json.as_ref().map(|r| r.meta).unwrap_or_default();
+        (
+            json!({
+                "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/reportExtensions/1.0.0/schema.json",
+                "entities": []
+            }),
+            m,
+        )
+    };
+
+    let entities = val
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("reportExtensions.json is not an object"))?
+        .entry("entities")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("reportExtensions.json entities is not an array"))?;
+
+    let ent_entry = if let Some(pos) = entities
+        .iter()
+        .position(|e| e.get("name").and_then(|v| v.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(entity)))
+    {
+        &mut entities[pos]
+    } else {
+        entities.push(json!({ "name": entity, "measures": [] }));
+        entities.last_mut().unwrap()
+    };
+
+    let measures = ent_entry
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Entity entry in reportExtensions.json is not an object"))?
+        .entry("measures")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("Entity measures is not an array"))?;
+
+    let mut mobj = Map::new();
+    mobj.insert("name".into(), json!(name));
+    mobj.insert("dataType".into(), json!("Double"));
+    mobj.insert("expression".into(), json!(expression));
+    if let Some(fs) = format_string {
+        mobj.insert("formatString".into(), json!(fs));
+    }
+
+    if let Some(pos) = measures
+        .iter()
+        .position(|m| m.get("name").and_then(|v| v.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+    {
+        measures[pos] = Value::Object(mobj);
+    } else {
+        measures.push(Value::Object(mobj));
+    }
+
+    write_json_atomic(&report.root_dir, &ext_path, &val, meta)?;
+    let rel = ext_path
+        .strip_prefix(&report.root_dir)
+        .unwrap_or(&ext_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok(EditOutcome {
+        modified_files: vec![rel],
+        summary: format!("Upserted extension measure '{entity}[{name}]' in reportExtensions.json"),
+        created_id: Some(name.to_string()),
+    })
+}
+
+/// Delete a thin-report extension measure from `definition/reportExtensions.json`.
+pub fn delete_extension_measure(report: &PbirReport, entity: &str, name: &str) -> Result<EditOutcome> {
+    let ext_path = report.report_dir.join("definition").join("reportExtensions.json");
+    if !ext_path.exists() {
+        bail!("definition/reportExtensions.json does not exist");
+    }
+    let (text, meta) = read_text_confined(&report.root_dir, &ext_path, MAX_TEXT_FILE_BYTES)?;
+    let mut val: Value = serde_json::from_str(&text)?;
+    let mut removed = false;
+    if let Some(entities) = val.get_mut("entities").and_then(|v| v.as_array_mut()) {
+        for ent in entities.iter_mut() {
+            if ent.get("name").and_then(|v| v.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(entity)) {
+                if let Some(measures) = ent.get_mut("measures").and_then(|v| v.as_array_mut()) {
+                    let before = measures.len();
+                    measures.retain(|m| !m.get("name").and_then(|v| v.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)));
+                    if measures.len() < before {
+                        removed = true;
+                    }
+                }
+            }
+        }
+        entities.retain(|e| {
+            e.get("measures")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+        });
+    }
+    if !removed {
+        bail!("Extension measure '{entity}[{name}]' not found in reportExtensions.json");
+    }
+    write_json_atomic(&report.root_dir, &ext_path, &val, meta)?;
+    let rel = ext_path
+        .strip_prefix(&report.root_dir)
+        .unwrap_or(&ext_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok(EditOutcome {
+        modified_files: vec![rel],
+        summary: format!("Deleted extension measure '{entity}[{name}]' from reportExtensions.json"),
+        created_id: None,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SchemaUpgradeEntry {
+    pub file: String,
+    pub old_schema: String,
+    pub new_schema: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SchemaUpgradeReport {
+    pub dry_run: bool,
+    pub upgraded: Vec<SchemaUpgradeEntry>,
+}
+
+fn parse_semver_triple(s: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = s.split('.');
+    let a = parts.next()?.parse().ok()?;
+    let b = parts.next()?.parse().ok()?;
+    let c = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((a, b, c))
+}
+
+/// Bulk-upgrade Microsoft Fabric PBIR `$schema` URLs across all JSON files in the report
+/// to latest published versions (never downgrades a newer version; supports `dry_run`).
+pub fn upgrade_schemas(
+    report: &PbirReport,
+    version_overrides: &HashMap<String, String>,
+    dry_run: bool,
+) -> Result<SchemaUpgradeReport> {
+    static SCHEMA_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SCHEMA_RE.get_or_init(|| {
+        Regex::new(r"^(https://developer\.microsoft\.com/json-schemas/fabric/item/report/(?:definition/)?)([A-Za-z0-9_-]+)/(\d+\.\d+\.\d+)/schema\.json$").unwrap()
+    });
+
+    let defaults: HashMap<&str, &str> = HashMap::from([
+        ("definitionProperties", "2.0.0"),
+        ("report", "3.3.0"),
+        ("pagesMetadata", "1.1.0"),
+        ("page", "2.1.0"),
+        ("visualContainer", "2.13.0"),
+        ("bookmarksMetadata", "1.0.0"),
+        ("bookmark", "2.1.0"),
+        ("reportExtensions", "1.0.0"),
+    ]);
+    for (k, v) in version_overrides {
+        if parse_semver_triple(v).is_none() {
+            bail!("Invalid target semver {v:?} for schema kind {k:?}");
+        }
+    }
+
+    let mut upgraded = Vec::new();
+    for jf in &report.all_json_files {
+        let Some(ref cur_url) = jf.schema_url else {
+            continue;
+        };
+        let Some(cap) = re.captures(cur_url) else {
+            continue;
+        };
+        let prefix = &cap[1];
+        let kind = &cap[2];
+        let cur_ver = &cap[3];
+        let target_ver = version_overrides
+            .get(kind)
+            .map(|s| s.as_str())
+            .or_else(|| defaults.get(kind).copied());
+        let Some(tver) = target_ver else {
+            continue;
+        };
+        let (Some(cv), Some(tv)) = (parse_semver_triple(cur_ver), parse_semver_triple(tver)) else {
+            continue;
+        };
+        // Never downgrade a newer version unless explicitly overridden
+        if tv <= cv && !version_overrides.contains_key(kind) {
+            continue;
+        }
+        if tv == cv {
+            continue;
+        }
+        let new_url = format!("{prefix}{kind}/{tver}/schema.json");
+        if !dry_run {
+            let mut val = jf.value.clone();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("$schema".into(), json!(new_url));
+                write_json_atomic(&report.root_dir, &jf.path, &val, jf.meta)?;
+            }
+        }
+        upgraded.push(SchemaUpgradeEntry {
+            file: jf.rel_path.clone(),
+            old_schema: cur_url.clone(),
+            new_schema: new_url,
+        });
+    }
+
+    Ok(SchemaUpgradeReport { dry_run, upgraded })
+}

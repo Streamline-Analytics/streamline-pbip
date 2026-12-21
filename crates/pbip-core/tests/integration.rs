@@ -652,3 +652,92 @@ async fn interactions_card_ref_sort_overrides_rebind_and_cross_report_copy() {
     let dst_report = PbirReport::load(&dst_dir.join("Demo.pbip")).unwrap();
     assert_eq!(dst_report.definition_pbir.as_ref().unwrap().value.pointer("/datasetReference/byPath/path").and_then(|v| v.as_str()), Some("../Demo.SemanticModel"));
 }
+
+#[tokio::test]
+async fn images_bookmarks_theme_push_extensions_and_schema_upgrade_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    scaffold_synthetic_pbip(dir.path());
+
+    // Add a custom theme in RegisteredResources
+    let reg_dir = dir.path().join("Demo.Report/StaticResources/RegisteredResources");
+    fs::create_dir_all(&reg_dir).unwrap();
+    fs::write(reg_dir.join("CustomTheme.json"), r##"{ "name": "Custom", "dataColors": ["#1C1917"] }"##).unwrap();
+    fs::write(
+        dir.path().join("Demo.Report/definition/report.json"),
+        r#"{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/report/3.1.0/schema.json",
+  "resourcePackages": [{
+    "name": "RegisteredResources",
+    "type": "RegisteredResources",
+    "items": [{ "name": "CustomTheme.json", "path": "CustomTheme.json", "type": "CustomTheme" }]
+  }]
+}"#,
+    )
+    .unwrap();
+
+    // 1. Add image + set page wallpaper + remove image
+    let logo_src = dir.path().join("logo.svg");
+    fs::write(&logo_src, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    edit::add_image(&report, &logo_src, Some("brand_logo.svg")).unwrap();
+    assert!(reg_dir.join("brand_logo.svg").exists());
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    edit::set_page_wallpaper(&report, "Executive Summary", Some("#F3EEE6"), Some(0.0), Some("brand_logo.svg")).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert_eq!(
+        report.find_page("Executive Summary").unwrap().file.value
+            .pointer("/objects/outspace/0/properties/image/image/url/expr/ResourcePackageItem/ItemName")
+            .and_then(|v| v.as_str()),
+        Some("brand_logo.svg")
+    );
+    edit::remove_image(&report, "brand_logo.svg").unwrap();
+    assert!(!reg_dir.join("brand_logo.svg").exists());
+
+    // 2. Standalone create_bookmark + update_bookmark
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let bm = edit::create_bookmark(&report, "Default View", "Executive Summary", false, true, true, &["vis001".into()]).unwrap();
+    let bmid = bm.created_id.unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert_eq!(edit::list_bookmarks(&report).len(), 1);
+    edit::update_bookmark(&report, &bmid, Some("Reset View"), Some(true), None, Some(false)).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert_eq!(report.bookmarks[0].display_name, "Reset View");
+    assert_eq!(report.bookmarks[0].file.value.pointer("/options/suppressActiveSection").and_then(|v| v.as_bool()), Some(true));
+    assert!(report.bookmarks[0].file.value.pointer("/options/suppressData").is_none());
+
+    // 3. Theme textClasses font + push_visual_to_theme
+    edit::set_visual_style(&report, Some("Executive Summary"), "vis001", Some("#FFFFFF"), Some("#373A36"), Some(10.0)).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    edit::set_theme_fonts(&report, "title", Some("Segoe UI Semibold"), Some(14.0), Some("#F5E6C8")).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let dry = edit::push_visual_to_theme(&report, Some("Executive Summary"), "vis001", true).unwrap();
+    assert!(dry.modified_files.is_empty());
+    edit::push_visual_to_theme(&report, Some("Executive Summary"), "vis001", false).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let theme_val = &report.themes[0].value;
+    assert_eq!(theme_val.pointer("/textClasses/title/fontFace").and_then(|v| v.as_str()), Some("Segoe UI Semibold"));
+    assert_eq!(theme_val.pointer("/visualStyles/cardVisual/*/border/0/radius").and_then(|v| v.as_f64()), Some(10.0));
+
+    // 4. Thin-report extension measure upsert + delete
+    edit::upsert_extension_measure(&report, "Sales", "Local Margin", "DIVIDE([Net Revenue], 100)", Some("0.0%")).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert!(report.report_extension_measures.contains("local margin"));
+    edit::delete_extension_measure(&report, "Sales", "Local Margin").unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert!(!report.report_extension_measures.contains("local margin"));
+
+    // 5. Bulk schema upgrade (3.1.0 -> 3.3.0, visualContainer 2.11.0 -> 2.13.0)
+    let upg_dry = edit::upgrade_schemas(&report, &HashMap::new(), true).unwrap();
+    assert!(upg_dry.upgraded.len() >= 2);
+    let upg = edit::upgrade_schemas(&report, &HashMap::new(), false).unwrap();
+    assert!(upg.upgraded.len() >= 2);
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert_eq!(
+        report.report_json.as_ref().unwrap().schema_url.as_deref(),
+        Some("https://developer.microsoft.com/json-schemas/fabric/item/report/definition/report/3.3.0/schema.json")
+    );
+    assert_eq!(
+        report.find_visual(Some("Executive Summary"), "vis001").unwrap().file.schema_url.as_deref(),
+        Some("https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.13.0/schema.json")
+    );
+}

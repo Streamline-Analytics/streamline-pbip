@@ -1,4 +1,4 @@
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 mod mcp;
 
@@ -714,6 +714,108 @@ enum EditCmd {
         #[arg(long)]
         semantic_model_id: Option<String>,
     },
+    /// Copy an image into StaticResources/RegisteredResources and register it in report.json
+    AddImage {
+        path: PathBuf,
+        image_file: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Remove a registered image from StaticResources/RegisteredResources and report.json
+    RemoveImage {
+        path: PathBuf,
+        name: String,
+    },
+    /// Set page wallpaper (objects.outspace) solid colour and/or registered image
+    SetWallpaper {
+        path: PathBuf,
+        page: String,
+        #[arg(long)]
+        bg: Option<String>,
+        #[arg(long)]
+        transparency: Option<f64>,
+        #[arg(long)]
+        image: Option<String>,
+    },
+    /// Create a standalone bookmark with capture flags and optional hidden visuals
+    CreateBookmark {
+        path: PathBuf,
+        #[arg(long)]
+        page: String,
+        name: String,
+        #[arg(long)]
+        no_data: bool,
+        #[arg(long)]
+        no_display: bool,
+        #[arg(long)]
+        no_current_page: bool,
+        #[arg(long = "hide")]
+        hidden_visuals: Vec<String>,
+    },
+    /// Rename or toggle capture flags on an existing bookmark
+    UpdateBookmark {
+        path: PathBuf,
+        bookmark: String,
+        #[arg(long)]
+        new_name: Option<String>,
+        #[arg(long)]
+        data: Option<bool>,
+        #[arg(long)]
+        display: Option<bool>,
+        #[arg(long)]
+        current_page: Option<bool>,
+    },
+    /// Set theme textClasses font face, size, and/or colour
+    SetThemeFonts {
+        path: PathBuf,
+        /// callout | title | header | label | largeTitle | lightLabel
+        #[arg(long)]
+        text_class: String,
+        #[arg(long)]
+        font_face: Option<String>,
+        #[arg(long)]
+        font_size: Option<f64>,
+        #[arg(long)]
+        color: Option<String>,
+    },
+    /// Promote a visual's styling into the report's custom theme visualStyles.<visualType>."*"
+    PushVisualToTheme {
+        path: PathBuf,
+        visual: String,
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Create or update a thin-report extension measure in definition/reportExtensions.json
+    UpsertExtensionMeasure {
+        path: PathBuf,
+        #[arg(long)]
+        entity: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        expression: String,
+        #[arg(long)]
+        format_string: Option<String>,
+    },
+    /// Delete a thin-report extension measure from definition/reportExtensions.json
+    DeleteExtensionMeasure {
+        path: PathBuf,
+        #[arg(long)]
+        entity: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Bulk-upgrade PBIR $schema URLs across the report to latest published versions
+    UpgradeSchemas {
+        path: PathBuf,
+        /// Optional overrides formatted as kind=X.Y.Z (repeatable)
+        #[arg(long = "override")]
+        overrides: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[tokio::main]
@@ -1133,6 +1235,71 @@ async fn run() -> Result<ExitCode> {
                         connection_string.as_deref(),
                         semantic_model_id.as_deref(),
                     )?
+                }
+                EditCmd::AddImage { path, image_file, name } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::add_image(&report, &image_file, name.as_deref())?
+                }
+                EditCmd::RemoveImage { path, name } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::remove_image(&report, &name)?
+                }
+                EditCmd::SetWallpaper { path, page, bg, transparency, image } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::set_page_wallpaper(&report, &page, bg.as_deref(), transparency, image.as_deref())?
+                }
+                EditCmd::CreateBookmark {
+                    path,
+                    page,
+                    name,
+                    no_data,
+                    no_display,
+                    no_current_page,
+                    hidden_visuals,
+                } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::create_bookmark(
+                        &report,
+                        &name,
+                        &page,
+                        !no_data,
+                        !no_display,
+                        !no_current_page,
+                        &hidden_visuals,
+                    )?
+                }
+                EditCmd::UpdateBookmark { path, bookmark, new_name, data, display, current_page } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::update_bookmark(&report, &bookmark, new_name.as_deref(), data, display, current_page)?
+                }
+                EditCmd::SetThemeFonts { path, text_class, font_face, font_size, color } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::set_theme_fonts(&report, &text_class, font_face.as_deref(), font_size, color.as_deref())?
+                }
+                EditCmd::PushVisualToTheme { path, visual, page, dry_run } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::push_visual_to_theme(&report, page.as_deref(), &visual, dry_run)?
+                }
+                EditCmd::UpsertExtensionMeasure { path, entity, name, expression, format_string } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::upsert_extension_measure(&report, &entity, &name, &expression, format_string.as_deref())?
+                }
+                EditCmd::DeleteExtensionMeasure { path, entity, name } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::delete_extension_measure(&report, &entity, &name)?
+                }
+                EditCmd::UpgradeSchemas { path, overrides, dry_run } => {
+                    let report = PbirReport::load(&path)?;
+                    let mut map = HashMap::new();
+                    for pair in overrides {
+                        let (k, v) = pair
+                            .split_once('=')
+                            .ok_or_else(|| anyhow::anyhow!("Expected kind=X.Y.Z, got {pair:?}"))?;
+                        map.insert(k.to_string(), v.to_string());
+                    }
+                    let res = edit::upgrade_schemas(&report, &map, dry_run)?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    return Ok(ExitCode::SUCCESS);
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
