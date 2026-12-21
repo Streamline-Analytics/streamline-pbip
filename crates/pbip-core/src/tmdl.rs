@@ -110,15 +110,90 @@ impl TmdlModel {
         let mut discourage_implicit_measures = false;
         let mut culture = None;
 
+        let mut has_value_filter_behavior = false;
+        let mut ref_tables: Vec<(String, usize)> = Vec::new();
         let model_tmdl = def_dir.join("model.tmdl");
+        let model_tmdl_rel = model_tmdl
+            .strip_prefix(display_base)
+            .unwrap_or(&model_tmdl)
+            .to_string_lossy()
+            .replace('\\', "/");
         if model_tmdl.exists() {
             let (text, _) = read_text_confined(&model_root, &model_tmdl, MAX_TEXT_FILE_BYTES)?;
-            for line in text.lines() {
+            for (idx, line) in text.lines().enumerate() {
                 let t = line.trim();
                 if t == "discourageImplicitMeasures" || t == "discourageImplicitMeasures: true" {
                     discourage_implicit_measures = true;
                 } else if let Some(rest) = t.strip_prefix("culture:") {
                     culture = Some(rest.trim().to_string());
+                } else if t.starts_with("valueFilterBehavior:") {
+                    has_value_filter_behavior = true;
+                } else if let Some(rest) = line.strip_prefix("ref table ") {
+                    let name = unquote_tmdl_name(rest.trim());
+                    if !name.is_empty() {
+                        ref_tables.push((name, idx + 1));
+                    }
+                }
+            }
+        }
+
+        // Check TMDL vs legacy model.bim coexistence
+        if model_tmdl.exists() && model_root.join("model.bim").exists() {
+            syntax_issues.push(TmdlSyntaxIssue {
+                code: "TMDL_BOTH_TMDL_AND_BIM".into(),
+                severity: "error".into(),
+                file: model_tmdl_rel.clone(),
+                line: 1,
+                message: "Both definition/model.tmdl (TMDL) and model.bim (TMSL) exist — Power BI Desktop treats them as mutually exclusive".into(),
+            });
+        }
+
+        // Check culture != en-US (Desktop creates empty AS DB as en-US)
+        if let Some(ref c) = culture {
+            if c != "en-US" {
+                syntax_issues.push(TmdlSyntaxIssue {
+                    code: "TMDL_CULTURE_NON_EN_US".into(),
+                    severity: "warning".into(),
+                    file: model_tmdl_rel.clone(),
+                    line: 1,
+                    message: format!(
+                        "Model culture is '{}' (Power BI Desktop creates empty models as 'en-US' and rejects culture changes after tables exist; keep sourceQueryCulture for regional formatting)",
+                        c
+                    ),
+                });
+            }
+        }
+
+        // Check database.tmdl compatibilityLevel >= 1606 (required for ValueFilterBehavior)
+        let db_tmdl = def_dir.join("database.tmdl");
+        if db_tmdl.exists() {
+            let (text, _) = read_text_confined(&model_root, &db_tmdl, MAX_TEXT_FILE_BYTES)?;
+            let db_rel = db_tmdl
+                .strip_prefix(display_base)
+                .unwrap_or(&db_tmdl)
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (idx, line) in text.lines().enumerate() {
+                if let Some(rest) = line.trim().strip_prefix("compatibilityLevel:") {
+                    if let Ok(level) = rest.trim().parse::<u32>() {
+                        if level < 1606 {
+                            syntax_issues.push(TmdlSyntaxIssue {
+                                code: "TMDL_COMPAT_TOO_LOW".into(),
+                                severity: if has_value_filter_behavior {
+                                    "error".into()
+                                } else {
+                                    "warning".into()
+                                },
+                                file: db_rel.clone(),
+                                line: idx + 1,
+                                message: format!(
+                                    "database.tmdl compatibilityLevel is {} (< 1606 required by Power BI Desktop for ValueFilterBehavior)",
+                                    level
+                                ),
+                            });
+                        }
+                    }
+                    break;
                 }
             }
         }
@@ -133,6 +208,31 @@ impl TmdlModel {
                 .to_string_lossy()
                 .replace('\\', "/");
             parse_relationships(&text, &rel_str, &mut relationships);
+            for (idx, line) in text.lines().enumerate() {
+                let t = line.trim();
+                let (key, val) = if let Some(v) = t.strip_prefix("fromColumn:") {
+                    ("fromColumn", v.trim())
+                } else if let Some(v) = t.strip_prefix("toColumn:") {
+                    ("toColumn", v.trim())
+                } else {
+                    continue;
+                };
+                if !val.contains('\'') {
+                    if let Some((tbl_part, col_part)) = val.split_once('.') {
+                        if col_part.contains(' ') {
+                            syntax_issues.push(TmdlSyntaxIssue {
+                                code: "TMDL_REL_COLUMN_UNQUOTED".into(),
+                                severity: "error".into(),
+                                file: rel_str.clone(),
+                                line: idx + 1,
+                                message: format!(
+                                    "{key} '{val}' has a space without single quotes (Desktop: TMDL Format Error / InvalidName). Use {tbl_part}.'{col_part}'"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
         }
 
         let mut tables = Vec::new();
@@ -159,6 +259,91 @@ impl TmdlModel {
                 let table = parse_table_tmdl(&text, &tpath, &rel_str, meta, &mut syntax_issues);
                 check_tmdl_precommit_hygiene(&text, &rel_str, &table, &mut syntax_issues);
                 tables.push(table);
+            }
+        }
+
+        // Cross-model ref table <-> tables/*.tmdl parity check
+        if !ref_tables.is_empty() && tables_dir.is_dir() {
+            let table_names_low: HashSet<String> = tables
+                .iter()
+                .flat_map(|t| {
+                    let stem = t
+                        .file
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    [t.name.to_ascii_lowercase(), stem]
+                })
+                .collect();
+            let ref_names_low: HashSet<String> =
+                ref_tables.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();
+            for (rname, rline) in &ref_tables {
+                if !table_names_low.contains(&rname.to_ascii_lowercase()) {
+                    syntax_issues.push(TmdlSyntaxIssue {
+                        code: "TMDL_REF_TABLE_MISSING_FILE".into(),
+                        severity: "error".into(),
+                        file: model_tmdl_rel.clone(),
+                        line: *rline,
+                        message: format!(
+                            "model.tmdl declares 'ref table {}' but no matching tables/*.tmdl exists",
+                            rname
+                        ),
+                    });
+                }
+            }
+            for tbl in &tables {
+                let stem_low = tbl
+                    .file
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !ref_names_low.contains(&tbl.name.to_ascii_lowercase())
+                    && !ref_names_low.contains(&stem_low)
+                {
+                    syntax_issues.push(TmdlSyntaxIssue {
+                        code: "TMDL_TABLE_FILE_NOT_REFERENCED".into(),
+                        severity: "error".into(),
+                        file: tbl.rel_path.clone(),
+                        line: 1,
+                        message: format!(
+                            "Table '{}' exists in {} but model.tmdl has no 'ref table' entry for it",
+                            tbl.name, tbl.rel_path
+                        ),
+                    });
+                }
+            }
+        }
+
+        // M shared expression vs table name collision check (Desktop: 'duplicate member <name>')
+        let expr_path = def_dir.join("expressions.tmdl");
+        if expr_path.exists() {
+            let (text, _) = read_text_confined(&model_root, &expr_path, MAX_TEXT_FILE_BYTES)?;
+            let expr_rel = expr_path
+                .strip_prefix(display_base)
+                .unwrap_or(&expr_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let table_names: HashMap<String, String> = tables
+                .iter()
+                .map(|t| (t.name.to_ascii_lowercase(), t.name.clone()))
+                .collect();
+            for (idx, line) in text.lines().enumerate() {
+                if let Some(rest) = line.strip_prefix("expression ") {
+                    let raw_name = rest.split('=').next().unwrap_or("").trim();
+                    let ename = unquote_tmdl_name(raw_name);
+                    if let Some(tname) = table_names.get(&ename.to_ascii_lowercase()) {
+                        syntax_issues.push(TmdlSyntaxIssue {
+                            code: "TMDL_M_TABLE_COLLISION".into(),
+                            severity: "error".into(),
+                            file: expr_rel.clone(),
+                            line: idx + 1,
+                            message: format!(
+                                "M expression '{}' collides with table '{}' (Desktop fatal: 'duplicate member {}')",
+                                ename, tname, ename
+                            ),
+                        });
+                    }
+                }
             }
         }
 
@@ -902,11 +1087,90 @@ fn check_tmdl_precommit_hygiene(
         }
     }
 
-    // 2. Line-by-line Desktop-frown indentation & residue checks
+    // 1b. Measure vs column collision on the same table (TOM is case-insensitive)
+    for m in &table.measures {
+        let key = m.name.to_ascii_lowercase();
+        if let Some(col) = table.columns.iter().find(|c| c.name.to_ascii_lowercase() == key) {
+            issues.push(TmdlSyntaxIssue {
+                code: "TMDL_MEASURE_COLUMN_COLLISION".into(),
+                severity: "error".into(),
+                file: rel_file.into(),
+                line: m.line,
+                message: format!(
+                    "Measure '{}' collides with column '{}' in table '{}' (TOM is case-insensitive; Desktop: PFE_XL_MEASURE_COLUMN_ALREADY_EXIST)",
+                    m.name, col.name, table.name
+                ),
+            });
+        }
+    }
+
+    // 1c. Every data table (with columns, and not a calculationGroup) must have at least one Full DataView partition
+    let has_calc_group = lines.iter().any(|l| l.trim() == "calculationGroup");
+    let has_full_partition = table.partitions.iter().any(|p| {
+        matches!(
+            p.kind.as_str(),
+            "m" | "calculated" | "entity" | "policyRange" | "calculationGroup"
+        )
+    });
+    if !has_full_partition && !has_calc_group && !table.columns.is_empty() {
+        issues.push(TmdlSyntaxIssue {
+            code: "TMDL_TABLE_NO_PARTITION".into(),
+            severity: "error".into(),
+            file: rel_file.into(),
+            line: 1,
+            message: format!(
+                "Table '{}' has columns but no Full DataView partition (m/calculated/entity/policyRange/calculationGroup) — Power BI Desktop will refuse to load the model",
+                table.name
+            ),
+        });
+    }
+
+    // 1d. Calculated table plain columns must declare sourceColumn
+    let is_calc_table = table.partitions.iter().any(|p| p.kind == "calculated");
+    if is_calc_table {
+        for c in &table.columns {
+            if c.expression.is_none() && c.source_column.is_none() {
+                issues.push(TmdlSyntaxIssue {
+                    code: "TMDL_CALCTABLE_NO_SOURCECOLUMN".into(),
+                    severity: "error".into(),
+                    file: rel_file.into(),
+                    line: c.line,
+                    message: format!(
+                        "Column '{}' in calculated table '{}' is missing sourceColumn (Desktop: PFE_TM_METADATA_CALCTABLE_COLUMN_MISSING_SOURCECOLUMN)",
+                        c.name, table.name
+                    ),
+                });
+            }
+        }
+    }
+
+    // 2. Line-by-line Desktop-frown indentation, structure & residue checks
     let mut prev_blank = false;
     let mut prev_prop: Option<&str> = None;
     let mut in_m_partition = false;
     let mut in_fenced_expr = false;
+    let mut in_fsd = false;
+    let mut cur_measure: Option<(String, usize, bool, bool)> = None; // (name, line, has_fs, has_fsd)
+    let mut cur_obj_owner: Option<String> = None;
+    let mut cur_obj_props: HashMap<String, usize> = HashMap::new();
+
+    let flush_measure_xor = |cur: &mut Option<(String, usize, bool, bool)>,
+                             issues: &mut Vec<TmdlSyntaxIssue>| {
+        if let Some((mname, mline, has_fs, has_fsd)) = cur.take() {
+            if has_fs && has_fsd {
+                issues.push(TmdlSyntaxIssue {
+                    code: "TMDL_FORMATSTRING_XOR_FSD".into(),
+                    severity: "error".into(),
+                    file: rel_file.into(),
+                    line: mline,
+                    message: format!(
+                        "Measure '{}' declares both formatString and formatStringDefinition (Desktop: PFE_TM_MEASURE_FORMAT_STRING_DEFINITION_CONFLICT)",
+                        mname
+                    ),
+                });
+            }
+        }
+    };
 
     let declared_cols: HashSet<String> = table
         .columns
@@ -926,11 +1190,104 @@ fn check_tmdl_precommit_hygiene(
             }
             continue;
         }
+
+        // Track 1-tab object headers BEFORE checking fenced expressions so `measure X = ````
+        // properly resets cur_obj_owner/cur_obj_props instead of inheriting the previous object.
+        let tab_depth = line.bytes().take_while(|b| *b == b'\t').count();
+        if !trimmed.is_empty()
+            && tab_depth <= 1
+            && !trimmed.starts_with("///")
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with("```")
+        {
+            flush_measure_xor(&mut cur_measure, issues);
+            if tab_depth == 1 {
+                if let Some(rest) = line.strip_prefix("\tmeasure ") {
+                    let mname = unquote_tmdl_name(rest.split('=').next().unwrap_or("").trim());
+                    cur_measure = Some((mname, lineno, false, false));
+                }
+                if line.starts_with("\tmeasure ")
+                    || line.starts_with("\tcolumn ")
+                    || line.starts_with("\tpartition ")
+                    || line.starts_with("\thierarchy ")
+                    || line.starts_with("\tcalculationItem ")
+                {
+                    cur_obj_owner = Some(trimmed.to_string());
+                    cur_obj_props.clear();
+                } else if !line.starts_with("\tdataType:")
+                    && !line.starts_with("\tformatString:")
+                    && !line.starts_with("\tdisplayFolder:")
+                {
+                    cur_obj_owner = None;
+                    cur_obj_props.clear();
+                }
+            } else {
+                cur_obj_owner = None;
+                cur_obj_props.clear();
+            }
+        }
+
         if trimmed.starts_with("```") || trimmed.ends_with("= ```") || trimmed.ends_with("=```") {
             in_fenced_expr = true;
+            in_fsd = false;
             prev_blank = false;
             prev_prop = None;
             continue;
+        }
+
+        // Table-level (1-tab) Desktop-frown property indent traps
+        if line.starts_with("\tdataType:") {
+            issues.push(TmdlSyntaxIssue {
+                code: "TMDL_DATATYPE_TABLE_INDENT".into(),
+                severity: "error".into(),
+                file: rel_file.into(),
+                line: lineno,
+                message: "dataType is indented at 1 tab (table scope); column/measure dataType must be 2 tabs (Desktop: UnknownKeyword)".into(),
+            });
+        }
+        if line.starts_with("\tformatString:") || line.starts_with("\tdisplayFolder:") {
+            let prop_name = trimmed.split(':').next().unwrap_or("");
+            issues.push(TmdlSyntaxIssue {
+                code: "TMDL_MEASURE_PROP_TABLE_INDENT".into(),
+                severity: "error".into(),
+                file: rel_file.into(),
+                line: lineno,
+                message: format!(
+                    "{prop_name} is indented at 1 tab (table scope); measure properties must be 2 tabs (Desktop: Invalid indentation)"
+                ),
+            });
+        }
+        // Nested calc-column `=` at 2-tab indent after properties
+        if line.starts_with("\t\t=") && line[3..].trim().is_empty() {
+            issues.push(TmdlSyntaxIssue {
+                code: "TMDL_CALC_EQUALS_NESTED".into(),
+                severity: "error".into(),
+                file: rel_file.into(),
+                line: lineno,
+                message: "Nested 2-tab '=' after column properties (Desktop: Invalid indentation). Put 'column Name =' then 3-tab DAX then 2-tab properties".into(),
+            });
+        }
+
+        // Track formatStringDefinition must be last property on a measure
+        if in_fsd {
+            if line.starts_with("\t\t\t") || trimmed.is_empty() {
+                // still inside FSD DAX body
+            } else if line.starts_with("\t\t") && !line.starts_with("\t\t\t") {
+                let prop_name = trimmed.split([':', '=']).next().unwrap_or("").trim();
+                issues.push(TmdlSyntaxIssue {
+                    code: "TMDL_FSD_NOT_LAST".into(),
+                    severity: "error".into(),
+                    file: rel_file.into(),
+                    line: lineno,
+                    message: format!(
+                        "Property '{}' follows formatStringDefinition (Desktop: Invalid indentation; place formatStringDefinition last on the measure)",
+                        prop_name
+                    ),
+                });
+                in_fsd = false;
+            } else {
+                in_fsd = false;
+            }
         }
 
         if line.starts_with("\tpartition ") {
@@ -945,16 +1302,17 @@ fn check_tmdl_precommit_hygiene(
             }
         }
 
-        // /// doc comment indentation check (2+ tabs orphans the following object on Desktop load,
-        // EXCEPT 2-tab `///` directly above a `\t\tlevel ` inside a hierarchy)
+        // /// doc comment indentation & orphan checks
         if trimmed.starts_with("///") {
-            let tab_indent = line.bytes().take_while(|b| *b == b'\t').count();
-            let next_is_level = tab_indent == 2
+            let tab_indent = tab_depth;
+            let next_is_nested_item = tab_indent == 2
                 && lines[idx + 1..]
                     .iter()
                     .find(|l| !l.trim().is_empty() && !l.trim().starts_with("///"))
-                    .is_some_and(|l| l.starts_with("\t\tlevel "));
-            if tab_indent >= 2 && !next_is_level {
+                    .is_some_and(|l| {
+                        l.starts_with("\t\tlevel ") || l.starts_with("\t\tcalculationItem ")
+                    });
+            if tab_indent >= 2 && !next_is_nested_item {
                 issues.push(TmdlSyntaxIssue {
                     code: "TMDL_DOC_COMMENT_INDENT".into(),
                     severity: "error".into(),
@@ -966,9 +1324,86 @@ fn check_tmdl_precommit_hygiene(
                     ),
                 });
             }
+            // Orphaned /// doc comment followed by blank line or EOF (check on last line of a /// run)
+            let next_line = lines.get(idx + 1).map(|l| l.trim());
+            if !next_line.is_some_and(|n| n.starts_with("///"))
+                && next_line.is_none_or(|n| n.is_empty())
+            {
+                issues.push(TmdlSyntaxIssue {
+                    code: "TMDL_DOC_COMMENT_ORPHANED".into(),
+                    severity: "error".into(),
+                    file: rel_file.into(),
+                    line: lineno,
+                    message: "Doc comment '///' is followed by a blank line or EOF instead of an object declaration (Desktop: Unexpected line type: Empty!)".into(),
+                });
+            }
             prev_blank = false;
             prev_prop = None;
             continue;
+        }
+
+        // Track formatString / formatStringDefinition on active measure
+        if tab_depth == 2 {
+            let is_fsd_start = trimmed
+                .strip_prefix("formatStringDefinition")
+                .is_some_and(|r| r.trim_start().starts_with('='));
+            if is_fsd_start {
+                in_fsd = true;
+                if let Some((_, _, _, ref mut has_fsd)) = cur_measure {
+                    *has_fsd = true;
+                }
+            } else if trimmed.starts_with("formatString:") {
+                if let Some((_, _, ref mut has_fs, _)) = cur_measure {
+                    *has_fs = true;
+                }
+            }
+
+            // Duplicate scalar property key on the same 1-tab object (e.g. duplicate formatStringDefinition/expression)
+            if let Some(ref owner) = cur_obj_owner {
+                let prop_key = trimmed
+                    .split_once(':')
+                    .map(|(k, _)| k.trim())
+                    .or_else(|| trimmed.split_once('=').map(|(k, _)| k.trim()))
+                    .unwrap_or("");
+                if matches!(
+                    prop_key,
+                    "formatStringDefinition"
+                        | "formatString"
+                        | "expression"
+                        | "dataType"
+                        | "lineageTag"
+                        | "summarizeBy"
+                        | "sourceColumn"
+                        | "sortByColumn"
+                        | "displayFolder"
+                        | "source"
+                        | "mode"
+                        | "dataCategory"
+                        | "isHidden"
+                        | "isNameInferred"
+                        | "isDataTypeInferred"
+                        | "isAvailableInMdx"
+                        | "encodingHint"
+                        | "defaultLabel"
+                        | "dataView"
+                        | "queryGroup"
+                ) {
+                    if let Some(&first_line) = cur_obj_props.get(prop_key) {
+                        issues.push(TmdlSyntaxIssue {
+                            code: "TMDL_DUPLICATE_PROPERTY".into(),
+                            severity: "error".into(),
+                            file: rel_file.into(),
+                            line: lineno,
+                            message: format!(
+                                "Object '{}' declares property '{}' twice (first at line {}) — Desktop refuses to merge duplicate TMDL properties",
+                                owner, prop_key, first_line
+                            ),
+                        });
+                    } else {
+                        cur_obj_props.insert(prop_key.to_string(), lineno);
+                    }
+                }
+            }
         }
 
         // Free-standing // line comment at table/object declaration indent (0 or 1 tab) outside M blocks
@@ -1039,6 +1474,69 @@ fn check_tmdl_precommit_hygiene(
         } else if !line.starts_with("\t\t") {
             prev_prop = None;
             prev_blank = false;
+        }
+    }
+    flush_measure_xor(&mut cur_measure, issues);
+
+    // 2b. Unbalanced curly braces `{`/`}` in DAX/M expression bodies (ignoring string literals & line comments)
+    {
+        let mut i = 0usize;
+        while i < lines.len() {
+            let line = lines[i];
+            let trimmed = line.trim();
+            let is_expr_start = trimmed.starts_with("source =")
+                || ((trimmed.starts_with("measure ") || trimmed.starts_with("column "))
+                    && trimmed.trim_end().ends_with('='));
+            if !is_expr_start {
+                i += 1;
+                continue;
+            }
+            let start_line = i + 1;
+            let base_indent = line.bytes().take_while(|b| *b == b'\t').count();
+            let mut opens = 0usize;
+            let mut closes = 0usize;
+            let count_braces = |s: &str, opens: &mut usize, closes: &mut usize| {
+                let mut in_str = false;
+                let mut prev_slash = false;
+                for ch in s.chars() {
+                    if !in_str && prev_slash && ch == '/' {
+                        break;
+                    }
+                    prev_slash = !in_str && ch == '/';
+                    if ch == '"' {
+                        in_str = !in_str;
+                    } else if !in_str {
+                        if ch == '{' {
+                            *opens += 1;
+                        } else if ch == '}' {
+                            *closes += 1;
+                        }
+                    }
+                }
+            };
+            count_braces(line, &mut opens, &mut closes);
+            i += 1;
+            while i < lines.len() {
+                let nxt = lines[i];
+                let nxt_indent = nxt.bytes().take_while(|b| *b == b'\t').count();
+                if !nxt.trim().is_empty() && nxt_indent <= base_indent {
+                    break;
+                }
+                count_braces(nxt, &mut opens, &mut closes);
+                i += 1;
+            }
+            if opens != closes {
+                issues.push(TmdlSyntaxIssue {
+                    code: "TMDL_BRACE_UNBALANCED".into(),
+                    severity: "error".into(),
+                    file: rel_file.into(),
+                    line: start_line,
+                    message: format!(
+                        "Expression starting at line {} has unbalanced braces ({} '{{' vs {} '}}') — Desktop will reject the DAX/M syntax",
+                        start_line, opens, closes
+                    ),
+                });
+            }
         }
     }
 

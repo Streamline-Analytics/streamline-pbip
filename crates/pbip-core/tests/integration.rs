@@ -103,7 +103,7 @@ fn scaffold_synthetic_pbip(root: &Path) {
 
     fs::write(
         model.join("definition/tables/Sales.tmdl"),
-        "table Sales\r\n\tcolumn Amount\r\n\t\tdataType: double\r\n\tmeasure 'Net Revenue' = SUM(Sales[Amount])\r\n\t\tformatString: $#,0\r\n\tmeasure Version = \"v1.0.0\"\r\n",
+        "table Sales\r\n\tcolumn Amount\r\n\t\tdataType: double\r\n\tmeasure 'Net Revenue' = SUM(Sales[Amount])\r\n\t\tformatString: $#,0\r\n\tmeasure Version = \"v1.0.0\"\r\n\tpartition Sales = m\r\n\t\tmode: import\r\n\t\tsource =\r\n\t\t\t#table({\"Amount\"}, {})\r\n",
     )
     .unwrap();
 }
@@ -266,4 +266,270 @@ async fn phase2_intelligence_wireframes_rename_and_blueprints() {
     let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
     let sp = lineage_docs::space_page_visuals(&report, "Executive Summary", 12.0, false).unwrap();
     assert_eq!(sp.gap_px, 12.0);
+}
+
+#[tokio::test]
+async fn desktop_frown_validators_catch_tmdl_and_pbir_traps() {
+    let dir = tempfile::tempdir().unwrap();
+    scaffold_synthetic_pbip(dir.path());
+
+    // 1. Inject TMDL traps: low compat with valueFilterBehavior, non-en-US culture, unquoted rel col,
+    //    M-vs-table collision, measure/column collision, FSD not last, FSD XOR formatString,
+    //    duplicate property, 1-tab dataType, orphaned /// doc comment, unbalanced braces.
+    fs::write(
+        dir.path().join("Demo.SemanticModel/definition/database.tmdl"),
+        "database\r\n\tcompatibilityLevel: 1604\r\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Demo.SemanticModel/definition/model.tmdl"),
+        "model Model\r\n\tculture: en-AU\r\n\tvalueFilterBehavior: independent\r\nref table Sales\r\nref table GhostTable\r\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Demo.SemanticModel/definition/relationships.tmdl"),
+        "relationship r1\r\n\tfromColumn: Sales.Order Date\r\n\ttoColumn: Sales.Amount\r\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Demo.SemanticModel/definition/expressions.tmdl"),
+        "expression Sales = 1\r\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Demo.SemanticModel/definition/tables/Sales.tmdl"),
+        concat!(
+            "table Sales\r\n",
+            "\t/// orphaned doc comment\r\n",
+            "\r\n",
+            "\tcolumn Amount\r\n",
+            "\tdataType: double\r\n",
+            "\t\tlineageTag: 111\r\n",
+            "\t\tlineageTag: 222\r\n",
+            "\tmeasure amount = SUM(Sales[Amount])\r\n",
+            "\t\tformatString: $#,0\r\n",
+            "\t\tformatStringDefinition =\r\n",
+            "\t\t\t\"$#,0\"\r\n",
+            "\t\tdisplayFolder: Metrics\r\n",
+            "\tmeasure Broken =\r\n",
+            "\t\tDATATABLE(\"a\", STRING, {{\"x\")\r\n",
+            "\tpartition Sales = m\r\n",
+            "\t\tmode: import\r\n",
+            "\t\tsource = 1\r\n",
+        ),
+    )
+    .unwrap();
+
+    // 2. Inject PBIR traps: unknown visualType, mixed tableEx active, bad columnWidth total:true,
+    //    broken expansionStates, orphan page folder.
+    fs::create_dir_all(dir.path().join("Demo.Report/definition/pages/orphanPage")).unwrap();
+    fs::write(
+        dir.path().join("Demo.Report/definition/pages/page001/visuals/vis001/visual.json"),
+        r#"{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.11.0/schema.json",
+  "name": "vis001",
+  "position": { "x": 24, "y": 96, "z": 1000, "width": 300, "height": 140, "tabOrder": 0 },
+  "visual": {
+    "visualType": "tableEx",
+    "query": {
+      "queryState": {
+        "Values": {
+          "projections": [
+            { "field": { "Column": { "Expression": { "SourceRef": { "Entity": "Sales" } }, "Property": "Amount" } }, "queryRef": "Sales.Amount", "active": true },
+            { "field": { "Measure": { "Expression": { "SourceRef": { "Entity": "Sales" } }, "Property": "amount" } }, "queryRef": "Sales.amount" }
+          ]
+        }
+      }
+    },
+    "objects": {
+      "columnWidth": [{ "selector": { "data": [{ "total": true }] } }]
+    },
+    "expansionStates": [{ "levels": [{}], "root": { "children": [{}] } }]
+  }
+}"#,
+    )
+    .unwrap();
+
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let model = TmdlModel::load(report.semantic_model_dir.as_deref().unwrap()).unwrap();
+    let res = validate_report(
+        &report,
+        Some(&model),
+        &ValidateOptions { check_schema: false, ..ValidateOptions::default() },
+    )
+    .await
+    .unwrap();
+    let codes: Vec<&str> = res.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    for expected in [
+        "TMDL_COMPAT_TOO_LOW",
+        "TMDL_CULTURE_NON_EN_US",
+        "TMDL_REF_TABLE_MISSING_FILE",
+        "TMDL_REL_COLUMN_UNQUOTED",
+        "TMDL_M_TABLE_COLLISION",
+        "TMDL_DOC_COMMENT_ORPHANED",
+        "TMDL_DATATYPE_TABLE_INDENT",
+        "TMDL_DUPLICATE_PROPERTY",
+        "TMDL_MEASURE_COLUMN_COLLISION",
+        "TMDL_FORMATSTRING_XOR_FSD",
+        "TMDL_FSD_NOT_LAST",
+        "TMDL_BRACE_UNBALANCED",
+        "PBIR_ORPHAN_PAGE_FOLDER",
+        "PBIR_TABLEEX_INACTIVE_PROJECTION",
+        "PBIR_COLUMN_WIDTH_SELECTOR",
+        "PBIR_EXPANSION_STATE_INVALID",
+    ] {
+        assert!(codes.contains(&expected), "missing {expected}; got {:?}", codes);
+    }
+}
+
+#[tokio::test]
+async fn clone_delete_set_page_bind_field_and_filter_pane_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    scaffold_synthetic_pbip(dir.path());
+
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    // 1. Clone page + verify cloned visual has fresh ID and pages.json updated
+    let cloned_page = edit::clone_page(&report, "Executive Summary", "Summary Copy").unwrap();
+    let new_pid = cloned_page.created_id.unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert_eq!(report.pages.len(), 2);
+    assert_eq!(report.page_order.len(), 2);
+    let cp = report.find_page("Summary Copy").unwrap();
+    assert_eq!(cp.id, new_pid);
+    assert_eq!(cp.visuals.len(), 1);
+    assert_ne!(cp.visuals[0].id, "vis001");
+
+    // 2. Clone visual onto cloned page with new coordinates, then bind/replace/remove field
+    let cloned_vis = edit::clone_visual(&report, Some("Executive Summary"), "vis001", Some("Summary Copy"), Some(360.0), Some(96.0)).unwrap();
+    let new_vid = cloned_vis.created_id.unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    edit::bind_visual_field(&report, Some("Summary Copy"), &new_vid, "Data", Some("Sales"), Some("Amount"), false, Some("Total Amount"), Some(0), None).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let v = report.find_visual(Some("Summary Copy"), &new_vid).unwrap();
+    assert_eq!(v.file.value.pointer("/visual/query/queryState/Data/projections/0/displayName").and_then(|x| x.as_str()), Some("Total Amount"));
+    assert_eq!(v.file.value.pointer("/visual/query/queryState/Data/projections/0/field/Column/Property").and_then(|x| x.as_str()), Some("Amount"));
+
+    // 3. Configure page metadata (hidden, landing, reorder) and report filter pane
+    edit::set_page_meta(&report, "Summary Copy", Some("HiddenInViewMode"), Some(1920.0), Some(1080.0), true, Some(0)).unwrap();
+    edit::set_filter_pane(&report, false).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert_eq!(report.page_order[0], new_pid);
+    assert_eq!(report.pages_meta.as_ref().unwrap().value.get("landingPageName").and_then(|x| x.as_str()), Some(new_pid.as_str()));
+    assert_eq!(report.report_json.as_ref().unwrap().value.pointer("/objects/outspacePane/0/properties/expanded/expr/Literal/Value").and_then(|x| x.as_str()), Some("false"));
+
+    // 4. Delete cloned visual and then delete cloned page cleanly
+    edit::delete_visual(&report, Some("Summary Copy"), &new_vid).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert_eq!(report.find_page("Summary Copy").unwrap().visuals.len(), 1);
+    edit::delete_page(&report, "Summary Copy").unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert_eq!(report.pages.len(), 1);
+    assert_eq!(report.page_order, vec!["page001"]);
+}
+
+#[tokio::test]
+async fn filters_move_visual_fonts_theme_property_and_catalog_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    scaffold_synthetic_pbip(dir.path());
+
+    // Add a custom theme in RegisteredResources so theme/font operations can be tested
+    let reg_dir = dir.path().join("Demo.Report/StaticResources/RegisteredResources");
+    fs::create_dir_all(&reg_dir).unwrap();
+    fs::write(
+        reg_dir.join("CustomTheme.json"),
+        r##"{ "name": "Custom", "dataColors": ["#112233"], "textClasses": { "label": { "fontFace": "Segoe UI" } } }"##,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Demo.Report/definition/report.json"),
+        r#"{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/report/3.3.0/schema.json",
+  "resourcePackages": [{
+    "name": "RegisteredResources",
+    "type": "RegisteredResources",
+    "items": [{ "name": "CustomTheme.json", "path": "CustomTheme.json", "type": "CustomTheme" }]
+  }]
+}"#,
+    )
+    .unwrap();
+
+    // 1. Visual-type catalog & roles
+    let cat = pbip_core::templates::visual_type_catalog();
+    assert!(cat.len() >= 50);
+    let combo = pbip_core::templates::describe_visual_roles("lineClusteredColumnComboChart").unwrap();
+    assert!(combo.roles.contains(&"Y2") && combo.default_value_role == Some("Y"));
+
+    // 2. Add + validate + remove typed PBIR filter (must pass validator with 0 UNQUOTED_LITERAL)
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let f = edit::add_filter(
+        &report,
+        "page",
+        Some("Executive Summary"),
+        None,
+        "Sales",
+        "Amount",
+        false,
+        &["100".into(), "200".into()],
+        true,
+        false,
+        true,
+        false,
+    )
+    .unwrap();
+    let fid = f.created_id.unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let model = TmdlModel::load(report.semantic_model_dir.as_deref().unwrap()).unwrap();
+    let val = validate_report(
+        &report,
+        Some(&model),
+        &ValidateOptions { check_schema: false, ..ValidateOptions::default() },
+    )
+    .await
+    .unwrap();
+    assert!(val.valid, "filter produced invalid report: {:?}", val.diagnostics);
+    edit::remove_filter(&report, "page", Some("Executive Summary"), None, &fid).unwrap();
+
+    // 3. Move visual across pages
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    edit::create_page(&report, "Target Page", 1280.0, 720.0, None).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    edit::move_visual_to_page(&report, Some("Executive Summary"), "vis001", "Target Page", Some(50.0), Some(80.0)).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert_eq!(report.find_page("Executive Summary").unwrap().visuals.len(), 0);
+    assert_eq!(report.find_page("Target Page").unwrap().visuals.len(), 1);
+
+    // 4. Audit + replace fonts & update theme colors
+    let fa = edit::audit_fonts(&report);
+    assert!(fa.fonts.iter().any(|x| x.font == "Segoe UI"));
+    edit::replace_font(&report, "Segoe UI", "Inter").unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    edit::set_theme_colors(&report, Some(&["#1C1917".into(), "#9A6B2F".into()]), Some("#F3EEE6"), None, None, Some("#2E7D32"), None, Some("#A63D40")).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let fa2 = edit::audit_fonts(&report);
+    assert!(fa2.fonts.iter().any(|x| x.font == "Inter"));
+    assert_eq!(report.themes[0].value.get("good").and_then(|v| v.as_str()), Some("#2E7D32"));
+
+    // 5. Generic set_property + typed Literal.Value guard
+    assert!(
+        edit::set_property(
+            &report,
+            "visual",
+            Some("Target Page"),
+            Some("vis001"),
+            "/visual/visualContainerObjects/title/0/properties/text/expr/Literal/Value",
+            serde_json::json!("UnquotedCrash"),
+        )
+        .is_err()
+    );
+    edit::set_property(
+        &report,
+        "visual",
+        Some("Target Page"),
+        Some("vis001"),
+        "/visual/visualContainerObjects/title/0/properties/text/expr/Literal/Value",
+        serde_json::json!("'Safe Title'"),
+    )
+    .unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    assert_eq!(report.find_visual(Some("Target Page"), "vis001").unwrap().title.as_deref(), Some("Safe Title"));
 }

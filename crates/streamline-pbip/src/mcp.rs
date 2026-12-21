@@ -242,16 +242,25 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "pbip_edit",
-            description: "Safely edit a PBIP report atomically (preserving CRLF/BOM): set title, style (bg/border/radius), textbox text, page solid background, create/rename page, create visual from 15 core templates, or role-aware hex recolour.",
+            description: "Safely edit a PBIP report atomically (preserving CRLF/BOM): title, style, textbox, page bg, create/rename/clone/delete/configure page, create/clone/move/delete visual, bind/replace/remove visual fields, add/remove filters, filter pane, audit/replace fonts, theme colors, generic JSON Pointer set_property, or role-aware hex recolour.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "operation": {
                         "type": "string",
-                        "enum": ["set_title", "set_style", "set_textbox", "set_page_bg", "create_page", "rename_page", "create_visual", "recolour"]
+                        "enum": [
+                            "set_title", "set_style", "set_textbox", "set_page_bg",
+                            "create_page", "rename_page", "clone_page", "delete_page", "set_page",
+                            "create_visual", "clone_visual", "move_visual", "delete_visual", "bind_field",
+                            "add_filter", "remove_filter", "set_filter_pane",
+                            "audit_fonts", "replace_font", "set_theme_colors", "set_property",
+                            "recolour"
+                        ]
                     },
+                    "scope": { "type": "string", "enum": ["report", "page", "visual"] },
                     "page": { "type": "string" },
+                    "target_page": { "type": "string" },
                     "visual": { "type": "string" },
                     "title": { "type": "string" },
                     "show": { "type": "boolean", "default": true },
@@ -262,15 +271,39 @@ fn tool_defs() -> Vec<ToolDef> {
                     "body": { "type": "string" },
                     "bold_colon_prefix": { "type": "boolean", "default": false },
                     "new_name": { "type": "string" },
+                    "visibility": { "type": "string", "enum": ["Visible", "HiddenInViewMode"] },
+                    "set_landing": { "type": "boolean", "default": false },
+                    "order_index": { "type": "integer", "minimum": 0 },
+                    "expanded": { "type": "boolean", "default": false },
                     "visual_type": { "type": "string", "enum": SUPPORTED_VISUAL_TEMPLATES },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "z": { "type": "number" },
                     "width": { "type": "number" },
                     "height": { "type": "number" },
+                    "role": { "type": "string" },
                     "entity": { "type": "string" },
                     "property": { "type": "string" },
                     "is_measure": { "type": "boolean", "default": true },
+                    "display_name": { "type": "string" },
+                    "replace_index": { "type": "integer", "minimum": 0 },
+                    "remove_index": { "type": "integer", "minimum": 0 },
+                    "values": { "type": "array", "items": { "type": "string" } },
+                    "numeric": { "type": "boolean", "default": false },
+                    "exclude": { "type": "boolean", "default": false },
+                    "hidden": { "type": "boolean", "default": false },
+                    "locked": { "type": "boolean", "default": false },
+                    "filter_selector": { "type": "string" },
+                    "old_font": { "type": "string" },
+                    "new_font": { "type": "string" },
+                    "data_colors": { "type": "array", "items": { "type": "string" } },
+                    "foreground": { "type": "string" },
+                    "table_accent": { "type": "string" },
+                    "good": { "type": "string" },
+                    "neutral": { "type": "string" },
+                    "bad": { "type": "string" },
+                    "json_pointer": { "type": "string" },
+                    "value": {},
                     "color_map": { "type": "object", "additionalProperties": { "type": "string" } },
                     "role_filter": { "type": "string" }
                 },
@@ -363,13 +396,15 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "pbip_schema",
-            description: "Query valid properties and definitions from Microsoft's official cached PBIR JSON schemas (developer.microsoft.com).",
+            description: "Query valid properties from Microsoft's official cached PBIR JSON schemas, or list canonical Power BI core visual types and their PBIR queryState data roles.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "schema_url": { "type": "string", "description": "Microsoft Fabric PBIR $schema URL (defaults to visualContainer 2.11.0)" },
                     "query": { "type": "string", "description": "Optional property or definition name filter (e.g. 'title', 'border', 'position')" },
-                    "offline": { "type": "boolean", "default": false }
+                    "offline": { "type": "boolean", "default": false },
+                    "list_types": { "type": "boolean", "default": false, "description": "List all canonical Power BI core visual types and their PBIR data roles" },
+                    "roles_for": { "type": "string", "description": "Return canonical PBIR data roles for a specific visualType (e.g. 'lineClusteredColumnComboChart')" }
                 }
             }),
         },
@@ -563,6 +598,120 @@ async fn handle_tool(
                     }
                     edit::recolour_hex(&report, &map, args.get("role_filter").and_then(|v| v.as_str()))?
                 }
+                "clone_page" => edit::clone_page(
+                    &report,
+                    page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                    args.get("new_name").or_else(|| args.get("title")).and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("new_name required"))?,
+                )?,
+                "delete_page" => edit::delete_page(
+                    &report,
+                    page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                )?,
+                "set_page" => edit::set_page_meta(
+                    &report,
+                    page.ok_or_else(|| anyhow::anyhow!("page required"))?,
+                    args.get("visibility").and_then(|v| v.as_str()),
+                    args.get("width").and_then(|v| v.as_f64()),
+                    args.get("height").and_then(|v| v.as_f64()),
+                    args.get("set_landing").and_then(|v| v.as_bool()).unwrap_or(false),
+                    args.get("order_index").and_then(|v| v.as_u64()).map(|n| n as usize),
+                )?,
+                "clone_visual" => edit::clone_visual(
+                    &report,
+                    page,
+                    visual.ok_or_else(|| anyhow::anyhow!("visual required"))?,
+                    args.get("target_page").and_then(|v| v.as_str()),
+                    args.get("x").and_then(|v| v.as_f64()),
+                    args.get("y").and_then(|v| v.as_f64()),
+                )?,
+                "delete_visual" => edit::delete_visual(
+                    &report,
+                    page,
+                    visual.ok_or_else(|| anyhow::anyhow!("visual required"))?,
+                )?,
+                "bind_field" => edit::bind_visual_field(
+                    &report,
+                    page,
+                    visual.ok_or_else(|| anyhow::anyhow!("visual required"))?,
+                    args.get("role").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("role required"))?,
+                    args.get("entity").and_then(|v| v.as_str()),
+                    args.get("property").and_then(|v| v.as_str()),
+                    args.get("is_measure").and_then(|v| v.as_bool()).unwrap_or(true),
+                    args.get("display_name").and_then(|v| v.as_str()),
+                    args.get("replace_index").and_then(|v| v.as_u64()).map(|n| n as usize),
+                    args.get("remove_index").and_then(|v| v.as_u64()).map(|n| n as usize),
+                )?,
+                "set_filter_pane" => edit::set_filter_pane(
+                    &report,
+                    args.get("expanded").and_then(|v| v.as_bool()).unwrap_or(false),
+                )?,
+                "move_visual" => edit::move_visual_to_page(
+                    &report,
+                    page,
+                    visual.ok_or_else(|| anyhow::anyhow!("visual required"))?,
+                    args.get("target_page").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("target_page required"))?,
+                    args.get("x").and_then(|v| v.as_f64()),
+                    args.get("y").and_then(|v| v.as_f64()),
+                )?,
+                "add_filter" => {
+                    let vals: Vec<String> = args
+                        .get("values")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    edit::add_filter(
+                        &report,
+                        args.get("scope").and_then(|v| v.as_str()).unwrap_or("page"),
+                        page,
+                        visual,
+                        args.get("entity").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("entity required"))?,
+                        args.get("property").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("property required"))?,
+                        args.get("is_measure").and_then(|v| v.as_bool()).unwrap_or(false),
+                        &vals,
+                        args.get("numeric").and_then(|v| v.as_bool()).unwrap_or(false),
+                        args.get("exclude").and_then(|v| v.as_bool()).unwrap_or(false),
+                        args.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false),
+                        args.get("locked").and_then(|v| v.as_bool()).unwrap_or(false),
+                    )?
+                }
+                "remove_filter" => edit::remove_filter(
+                    &report,
+                    args.get("scope").and_then(|v| v.as_str()).unwrap_or("page"),
+                    page,
+                    visual,
+                    args.get("filter_selector").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("filter_selector required"))?,
+                )?,
+                "audit_fonts" => {
+                    return Ok(serde_json::to_value(edit::audit_fonts(&report))?);
+                }
+                "replace_font" => edit::replace_font(
+                    &report,
+                    args.get("old_font").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("old_font required"))?,
+                    args.get("new_font").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("new_font required"))?,
+                )?,
+                "set_theme_colors" => {
+                    let dc: Option<Vec<String>> = args.get("data_colors").and_then(|v| v.as_array()).map(|a| {
+                        a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
+                    });
+                    edit::set_theme_colors(
+                        &report,
+                        dc.as_deref(),
+                        args.get("bg_hex").and_then(|v| v.as_str()),
+                        args.get("foreground").and_then(|v| v.as_str()),
+                        args.get("table_accent").and_then(|v| v.as_str()),
+                        args.get("good").and_then(|v| v.as_str()),
+                        args.get("neutral").and_then(|v| v.as_str()),
+                        args.get("bad").and_then(|v| v.as_str()),
+                    )?
+                }
+                "set_property" => edit::set_property(
+                    &report,
+                    args.get("scope").and_then(|v| v.as_str()).unwrap_or("visual"),
+                    page,
+                    visual,
+                    args.get("json_pointer").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("json_pointer required"))?,
+                    args.get("value").cloned().ok_or_else(|| anyhow::anyhow!("value required"))?,
+                )?,
                 other => bail!("Unknown pbip_edit operation: {other:?}"),
             };
             Ok(serde_json::to_value(out)?)
@@ -762,6 +911,14 @@ async fn handle_tool(
             }
         }
         "pbip_schema" => {
+            if let Some(vt) = args.get("roles_for").and_then(|v| v.as_str()) {
+                let spec = pbip_core::templates::describe_visual_roles(vt)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown core visualType: {vt:?}"))?;
+                return Ok(serde_json::to_value(spec)?);
+            }
+            if args.get("list_types").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Ok(serde_json::to_value(pbip_core::templates::visual_type_catalog())?);
+            }
             let url = args
                 .get("schema_url")
                 .and_then(|v| v.as_str())

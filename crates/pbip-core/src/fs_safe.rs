@@ -363,6 +363,22 @@ pub fn read_user_file_safe(path: &Path, max_bytes: usize) -> Result<(String, Fil
     read_text_confined(parent, &abs, max_bytes)
 }
 
+/// Safely delete an existing directory strictly inside `root` (never `root` itself, never symlinks).
+pub fn remove_dir_confined(root: &Path, target: &Path) -> Result<()> {
+    let canon_root = root
+        .canonicalize()
+        .with_context(|| format!("Root directory does not exist: {}", root.display()))?;
+    let safe = confine_existing_file(&canon_root, target)?;
+    if safe == canon_root {
+        bail!("Refusing to delete root directory itself: {}", canon_root.display());
+    }
+    if !safe.is_dir() {
+        bail!("Target is not a directory: {}", safe.display());
+    }
+    fs::remove_dir_all(&safe).with_context(|| format!("Failed to delete {}", safe.display()))?;
+    Ok(())
+}
+
 /// Generate a 20-character lowercase hex ID matching Power BI Desktop's PBIR identifier format.
 pub fn generate_pbir_id(seed: &str) -> String {
     let mut h = Sha256::new();

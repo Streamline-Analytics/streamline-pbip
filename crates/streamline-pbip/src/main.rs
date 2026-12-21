@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod mcp;
 
 use anyhow::Result;
@@ -91,7 +93,7 @@ enum Cmd {
         #[arg(long)]
         init_info_page: bool,
     },
-    /// Describe valid properties from Microsoft's official PBIR JSON schema
+    /// Describe valid properties from Microsoft's official PBIR JSON schema, or list visual types & data roles
     Schema {
         /// Optional property or definition substring filter (e.g. 'title', 'border')
         query: Option<String>,
@@ -100,6 +102,12 @@ enum Cmd {
         url: String,
         #[arg(long)]
         offline: bool,
+        /// List all canonical Power BI core visual types and their PBIR data roles
+        #[arg(long)]
+        types: bool,
+        /// Show canonical PBIR data roles for a specific visualType (e.g. lineClusteredColumnComboChart)
+        #[arg(long)]
+        roles: Option<String>,
     },
     /// Query blast radius (where a table/column/measure is used across PBIR + TMDL)
     WhereUsed {
@@ -363,6 +371,187 @@ enum EditCmd {
         #[arg(long)]
         role: Option<String>,
     },
+    /// Deep-clone a page and all its visuals with fresh PBIR IDs
+    ClonePage {
+        path: PathBuf,
+        page: String,
+        new_name: String,
+    },
+    /// Safely delete a page and update pages.json
+    DeletePage {
+        path: PathBuf,
+        page: String,
+    },
+    /// Clone a visual (all styling & bindings) onto the same or another page
+    CloneVisual {
+        path: PathBuf,
+        visual: String,
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        target_page: Option<String>,
+        #[arg(long)]
+        x: Option<f64>,
+        #[arg(long)]
+        y: Option<f64>,
+    },
+    /// Safely delete a visual folder
+    DeleteVisual {
+        path: PathBuf,
+        visual: String,
+        #[arg(long)]
+        page: Option<String>,
+    },
+    /// Update page visibility, dimensions, landingPageName, or pageOrder position
+    SetPage {
+        path: PathBuf,
+        page: String,
+        /// Visible | HiddenInViewMode
+        #[arg(long)]
+        visibility: Option<String>,
+        #[arg(long)]
+        width: Option<f64>,
+        #[arg(long)]
+        height: Option<f64>,
+        /// Set this page as pages.json landingPageName
+        #[arg(long)]
+        landing: bool,
+        /// Move page to 0-based index in pages.json pageOrder
+        #[arg(long)]
+        order_index: Option<usize>,
+    },
+    /// Add, replace, or remove a field binding in visual.query.queryState.<role>
+    BindField {
+        path: PathBuf,
+        visual: String,
+        #[arg(long)]
+        page: Option<String>,
+        /// Data role (e.g. Values, Category, Y, Y2, Rows, Columns, Data)
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        entity: Option<String>,
+        #[arg(long)]
+        property: Option<String>,
+        /// Bind as Column instead of Measure
+        #[arg(long)]
+        column: bool,
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Replace existing projection at 0-based index
+        #[arg(long)]
+        replace_index: Option<usize>,
+        /// Remove existing projection at 0-based index
+        #[arg(long)]
+        remove_index: Option<usize>,
+    },
+    /// Set report.json filter pane expanded state (true | false)
+    SetFilterPane {
+        path: PathBuf,
+        /// Pass --expanded to open the filter pane (default: collapsed)
+        #[arg(long)]
+        expanded: bool,
+    },
+    /// Move a visual from its current page to another page
+    MoveVisual {
+        path: PathBuf,
+        visual: String,
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        target_page: String,
+        #[arg(long)]
+        x: Option<f64>,
+        #[arg(long)]
+        y: Option<f64>,
+    },
+    /// Add a PBIR categorical filter (report | page | visual scope) with valid typed literals
+    AddFilter {
+        path: PathBuf,
+        /// Scope: report | page | visual
+        #[arg(long, default_value = "page")]
+        scope: String,
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        visual: Option<String>,
+        #[arg(long)]
+        entity: String,
+        #[arg(long)]
+        property: String,
+        /// Filter on a measure instead of a column
+        #[arg(long)]
+        measure: bool,
+        /// Filter values (repeatable)
+        #[arg(long = "value")]
+        values: Vec<String>,
+        /// Treat values as numeric literals (suffix L/D)
+        #[arg(long)]
+        numeric: bool,
+        /// Exclude matching values instead of including them
+        #[arg(long)]
+        exclude: bool,
+        #[arg(long)]
+        hidden: bool,
+        #[arg(long)]
+        locked: bool,
+    },
+    /// Remove a filter from filterConfig.filters by name, Entity.Property, or 0-based index
+    RemoveFilter {
+        path: PathBuf,
+        /// Scope: report | page | visual
+        #[arg(long, default_value = "page")]
+        scope: String,
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        visual: Option<String>,
+        /// Filter id/name, Entity.Property, or 0-based index
+        selector: String,
+    },
+    /// Audit all font families used across visuals, pages, and theme files
+    AuditFonts {
+        path: PathBuf,
+    },
+    /// Replace a font family across custom theme files, pages, and visuals
+    ReplaceFont {
+        path: PathBuf,
+        old_font: String,
+        new_font: String,
+    },
+    /// Update palette colors in the report's custom theme JSON
+    SetThemeColors {
+        path: PathBuf,
+        #[arg(long = "data-color")]
+        data_colors: Vec<String>,
+        #[arg(long)]
+        background: Option<String>,
+        #[arg(long)]
+        foreground: Option<String>,
+        #[arg(long)]
+        table_accent: Option<String>,
+        #[arg(long)]
+        good: Option<String>,
+        #[arg(long)]
+        neutral: Option<String>,
+        #[arg(long)]
+        bad: Option<String>,
+    },
+    /// Generic atomic JSON Pointer property setter (report | page | visual scope)
+    SetProperty {
+        path: PathBuf,
+        /// Scope: report | page | visual
+        #[arg(long, default_value = "visual")]
+        scope: String,
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        visual: Option<String>,
+        /// RFC 6901 JSON Pointer (e.g. /visual/drillFilterOtherVisuals)
+        pointer: String,
+        /// JSON value (e.g. true, 14, "\"hello\"", or an object/array)
+        value_json: String,
+    },
 }
 
 #[tokio::main]
@@ -548,6 +737,133 @@ async fn run() -> Result<ExitCode> {
                     }
                     edit::recolour_hex(&report, &map, role.as_deref())?
                 }
+                EditCmd::ClonePage { path, page, new_name } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::clone_page(&report, &page, &new_name)?
+                }
+                EditCmd::DeletePage { path, page } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::delete_page(&report, &page)?
+                }
+                EditCmd::CloneVisual { path, visual, page, target_page, x, y } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::clone_visual(&report, page.as_deref(), &visual, target_page.as_deref(), x, y)?
+                }
+                EditCmd::DeleteVisual { path, visual, page } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::delete_visual(&report, page.as_deref(), &visual)?
+                }
+                EditCmd::SetPage { path, page, visibility, width, height, landing, order_index } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::set_page_meta(&report, &page, visibility.as_deref(), width, height, landing, order_index)?
+                }
+                EditCmd::BindField {
+                    path,
+                    visual,
+                    page,
+                    role,
+                    entity,
+                    property,
+                    column,
+                    display_name,
+                    replace_index,
+                    remove_index,
+                } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::bind_visual_field(
+                        &report,
+                        page.as_deref(),
+                        &visual,
+                        &role,
+                        entity.as_deref(),
+                        property.as_deref(),
+                        !column,
+                        display_name.as_deref(),
+                        replace_index,
+                        remove_index,
+                    )?
+                }
+                EditCmd::SetFilterPane { path, expanded } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::set_filter_pane(&report, expanded)?
+                }
+                EditCmd::MoveVisual { path, visual, page, target_page, x, y } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::move_visual_to_page(&report, page.as_deref(), &visual, &target_page, x, y)?
+                }
+                EditCmd::AddFilter {
+                    path,
+                    scope,
+                    page,
+                    visual,
+                    entity,
+                    property,
+                    measure,
+                    values,
+                    numeric,
+                    exclude,
+                    hidden,
+                    locked,
+                } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::add_filter(
+                        &report,
+                        &scope,
+                        page.as_deref(),
+                        visual.as_deref(),
+                        &entity,
+                        &property,
+                        measure,
+                        &values,
+                        numeric,
+                        exclude,
+                        hidden,
+                        locked,
+                    )?
+                }
+                EditCmd::RemoveFilter { path, scope, page, visual, selector } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::remove_filter(&report, &scope, page.as_deref(), visual.as_deref(), &selector)?
+                }
+                EditCmd::AuditFonts { path } => {
+                    let report = PbirReport::load(&path)?;
+                    let audit = edit::audit_fonts(&report);
+                    println!("{}", serde_json::to_string_pretty(&audit)?);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                EditCmd::ReplaceFont { path, old_font, new_font } => {
+                    let report = PbirReport::load(&path)?;
+                    edit::replace_font(&report, &old_font, &new_font)?
+                }
+                EditCmd::SetThemeColors {
+                    path,
+                    data_colors,
+                    background,
+                    foreground,
+                    table_accent,
+                    good,
+                    neutral,
+                    bad,
+                } => {
+                    let report = PbirReport::load(&path)?;
+                    let dc = if data_colors.is_empty() { None } else { Some(data_colors.as_slice()) };
+                    edit::set_theme_colors(
+                        &report,
+                        dc,
+                        background.as_deref(),
+                        foreground.as_deref(),
+                        table_accent.as_deref(),
+                        good.as_deref(),
+                        neutral.as_deref(),
+                        bad.as_deref(),
+                    )?
+                }
+                EditCmd::SetProperty { path, scope, page, visual, pointer, value_json } => {
+                    let report = PbirReport::load(&path)?;
+                    let val: serde_json::Value = serde_json::from_str(&value_json)
+                        .unwrap_or_else(|_| serde_json::Value::String(value_json.clone()));
+                    edit::set_property(&report, &scope, page.as_deref(), visual.as_deref(), &pointer, val)?
+                }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(ExitCode::SUCCESS)
@@ -724,7 +1040,18 @@ async fn run() -> Result<ExitCode> {
                 ExitCode::SUCCESS
             })
         }
-        Cmd::Schema { query, url, offline } => {
+        Cmd::Schema { query, url, offline, types, roles } => {
+            if let Some(vt) = roles {
+                let spec = pbip_core::templates::describe_visual_roles(&vt)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown core visualType: {vt:?}"))?;
+                println!("{}", serde_json::to_string_pretty(&spec)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            if types {
+                let cat = pbip_core::templates::visual_type_catalog();
+                println!("{}", serde_json::to_string_pretty(&cat)?);
+                return Ok(ExitCode::SUCCESS);
+            }
             let mut reg = SchemaRegistry::new(offline)?;
             let desc = reg.describe(&url, query.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&desc)?);

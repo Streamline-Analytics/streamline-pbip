@@ -315,6 +315,7 @@ pub async fn validate_report_with_registry(
     }
 
     // 5. Desktop-trap checks on report, pages, and visuals
+    check_pbir_desktop_structure(report, &report_rel, &mut diags);
     if let Some(rj) = &report.report_json {
         if let Some(filters) = rj.value.pointer("/filterConfig/filters").and_then(|v| v.as_array()) {
             for (i, f) in filters.iter().enumerate() {
@@ -627,7 +628,7 @@ fn is_valid_pbir_string_literal(s: &str) -> bool {
     true
 }
 
-fn is_valid_pbir_typed_literal(s: &str) -> bool {
+pub fn is_valid_pbir_typed_literal(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() {
         return false;
@@ -1203,6 +1204,530 @@ fn detect_duplicate_label_prefix<'a>(label: &'a str, rhs: &str) -> Option<&'a st
         Some(label)
     } else {
         None
+    }
+}
+
+const CORE_VISUAL_TYPES: &[&str] = &[
+    "actionButton",
+    "advancedSlicerVisual",
+    "aiNarratives",
+    "areaChart",
+    "azureMap",
+    "barChart",
+    "basicShape",
+    "bookmarkNavigator",
+    "card",
+    "cardVisual",
+    "clusteredBarChart",
+    "clusteredColumnChart",
+    "columnChart",
+    "decompositionTreeVisual",
+    "donutChart",
+    "filledMap",
+    "funnel",
+    "gauge",
+    "hundredPercentStackedAreaChart",
+    "hundredPercentStackedBarChart",
+    "hundredPercentStackedColumnChart",
+    "image",
+    "keyDriversVisual",
+    "kpi",
+    "lineChart",
+    "lineClusteredColumnComboChart",
+    "lineStackedColumnComboChart",
+    "listSlicer",
+    "map",
+    "matrix",
+    "multiRowCard",
+    "pageNavigator",
+    "pieChart",
+    "pivotTable",
+    "powerAutomateButton",
+    "powerApps",
+    "pythonVisual",
+    "qnaVisual",
+    "ribbonChart",
+    "scatterChart",
+    "scriptVisual",
+    "shape",
+    "shapeMap",
+    "slicer",
+    "stackedAreaChart",
+    "tableEx",
+    "textSlicer",
+    "textbox",
+    "treemap",
+    "visualGroup",
+    "waterfallChart",
+];
+
+fn is_valid_page_slug(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn check_pbir_desktop_structure(report: &PbirReport, report_rel: &str, diags: &mut Vec<Diagnostic>) {
+    // 1. definition.pbir datasetReference resolution
+    if let Some(dp) = &report.definition_pbir {
+        let ds = dp.value.get("datasetReference").and_then(|v| v.as_object());
+        if let Some(ds) = ds {
+            if let Some(bp) = ds.get("byPath") {
+                let path_str = bp.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if path_str.is_empty() {
+                    diags.push(Diagnostic {
+                        code: "PBIR_BYPATH_MISSING".into(),
+                        severity: Severity::Error,
+                        file: dp.rel_path.clone(),
+                        line: None,
+                        json_pointer: Some("/datasetReference/byPath/path".into()),
+                        message: "definition.pbir datasetReference.byPath.path is empty".into(),
+                    });
+                } else {
+                    let resolved = crate::fs_safe::join_relative_components(&report.report_dir, path_str)
+                        .ok()
+                        .and_then(|p| crate::fs_safe::confine_existing_file(&report.root_dir, &p).ok())
+                        .filter(|p| p.is_dir());
+                    if resolved.is_none() {
+                        diags.push(Diagnostic {
+                            code: "PBIR_BYPATH_MISSING".into(),
+                            severity: Severity::Error,
+                            file: dp.rel_path.clone(),
+                            line: None,
+                            json_pointer: Some("/datasetReference/byPath/path".into()),
+                            message: format!(
+                                "datasetReference.byPath.path '{}' does not resolve to a semantic model directory",
+                                path_str
+                            ),
+                        });
+                    }
+                }
+            } else if let Some(bc) = ds.get("byConnection") {
+                let cs = bc.get("connectionString").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if cs.is_empty() {
+                    diags.push(Diagnostic {
+                        code: "PBIR_BYCONNECTION_EMPTY".into(),
+                        severity: Severity::Error,
+                        file: dp.rel_path.clone(),
+                        line: None,
+                        json_pointer: Some("/datasetReference/byConnection/connectionString".into()),
+                        message: "definition.pbir datasetReference.byConnection is missing connectionString".into(),
+                    });
+                }
+            } else {
+                diags.push(Diagnostic {
+                    code: "PBIR_NO_DATASET_REF".into(),
+                    severity: Severity::Error,
+                    file: dp.rel_path.clone(),
+                    line: None,
+                    json_pointer: Some("/datasetReference".into()),
+                    message: "definition.pbir datasetReference must contain byPath or byConnection".into(),
+                });
+            }
+        }
+    }
+
+    // 2. Page folder slug regex, pageOrder parity, and orphan page folders
+    // Note: Power BI Desktop matches `pages.json` `pageOrder` against each page's `page.json` `"name"`
+    // field (not necessarily the directory name — human-readable folder names are valid in PBIR).
+    let pages_dir = report.report_dir.join("definition").join("pages");
+    let pages_meta_rel = report
+        .pages_meta
+        .as_ref()
+        .map(|m| m.rel_path.clone())
+        .unwrap_or_else(|| format!("{report_rel}/definition/pages/pages.json"));
+    if pages_dir.is_dir() && !report.page_order.is_empty() {
+        let mut known_page_ids: HashSet<String> = report.pages.iter().map(|p| p.id.clone()).collect();
+        let mut folder_to_id: HashMap<String, Option<String>> = HashMap::new();
+        for p in &report.pages {
+            if let Some(fname) = p
+                .file
+                .path
+                .parent()
+                .and_then(|d| d.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+            {
+                folder_to_id.insert(fname, Some(p.id.clone()));
+            }
+        }
+        let mut on_disk_folders: Vec<(String, std::path::PathBuf)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&pages_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().to_string();
+                let slug = fname.strip_suffix(".Page").unwrap_or(&fname).to_string();
+                if !is_valid_page_slug(&slug) {
+                    let rel = p
+                        .strip_prefix(&report.root_dir)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    diags.push(Diagnostic {
+                        code: "PBIR_PAGE_NAME_INVALID".into(),
+                        severity: Severity::Error,
+                        file: rel,
+                        line: None,
+                        json_pointer: None,
+                        message: format!(
+                            "Page folder '{}' contains characters outside [A-Za-z0-9_-] — Power BI Desktop will silently ignore this page",
+                            fname
+                        ),
+                    });
+                }
+                if !folder_to_id.contains_key(&fname) {
+                    folder_to_id.insert(fname.clone(), None);
+                } else {
+                    known_page_ids.insert(slug.clone());
+                }
+                on_disk_folders.push((fname, p));
+            }
+        }
+        let order_set: HashSet<&str> = report.page_order.iter().map(|s| s.as_str()).collect();
+        for pid in &report.page_order {
+            if !is_valid_page_slug(pid) {
+                diags.push(Diagnostic {
+                    code: "PBIR_PAGE_NAME_INVALID".into(),
+                    severity: Severity::Error,
+                    file: pages_meta_rel.clone(),
+                    line: None,
+                    json_pointer: Some("/pageOrder".into()),
+                    message: format!(
+                        "Page ID '{}' contains characters outside [A-Za-z0-9_-] — Power BI Desktop will silently ignore this page",
+                        pid
+                    ),
+                });
+            }
+            if !known_page_ids.contains(pid) {
+                diags.push(Diagnostic {
+                    code: "PBIR_PAGE_FOLDER_MISSING".into(),
+                    severity: Severity::Error,
+                    file: pages_meta_rel.clone(),
+                    line: None,
+                    json_pointer: Some("/pageOrder".into()),
+                    message: format!(
+                        "pages.json pageOrder lists '{}' but no matching page.json exists under definition/pages/",
+                        pid
+                    ),
+                });
+            }
+        }
+        for (fname, folder) in &on_disk_folders {
+            let slug = fname.strip_suffix(".Page").unwrap_or(fname);
+            let page_id = folder_to_id.get(fname).and_then(|o| o.as_deref()).unwrap_or(slug);
+            if !order_set.contains(page_id) && !order_set.contains(slug) {
+                let rel = folder
+                    .strip_prefix(&report.root_dir)
+                    .unwrap_or(folder)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                diags.push(Diagnostic {
+                    code: "PBIR_ORPHAN_PAGE_FOLDER".into(),
+                    severity: Severity::Warning,
+                    file: rel,
+                    line: None,
+                    json_pointer: None,
+                    message: format!(
+                        "Page folder '{}' (id='{}') is not listed in pages.json pageOrder (delete it or add it to pageOrder)",
+                        fname, page_id
+                    ),
+                });
+            }
+        }
+    }
+
+    // 3. report.json resourcePackages (StaticResources files + baseTheme registration) and custom visual ids
+    let mut custom_visual_ids: HashSet<String> = HashSet::new();
+    if let Some(rj) = &report.report_json {
+        if let Some(pkgs) = rj.value.get("resourcePackages").and_then(|v| v.as_array()) {
+            for (pi, pkg) in pkgs.iter().enumerate() {
+                let ptype = pkg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if ptype == "CustomVisual" {
+                    if let Some(name) = pkg.get("name").and_then(|v| v.as_str()) {
+                        custom_visual_ids.insert(name.to_string());
+                    }
+                }
+                if ptype != "SharedResources" && ptype != "RegisteredResources" {
+                    continue;
+                }
+                if let Some(items) = pkg.get("items").and_then(|v| v.as_array()) {
+                    for (ii, item) in items.iter().enumerate() {
+                        let Some(item_path) = item.get("path").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if item_path.is_empty() {
+                            continue;
+                        }
+                        let target = report
+                            .report_dir
+                            .join("StaticResources")
+                            .join(ptype)
+                            .join(item_path);
+                        if !target.exists() {
+                            diags.push(Diagnostic {
+                                code: "PBIR_RESOURCE_MISSING".into(),
+                                severity: Severity::Error,
+                                file: rj.rel_path.clone(),
+                                line: None,
+                                json_pointer: Some(format!("/resourcePackages/{pi}/items/{ii}/path")),
+                                message: format!(
+                                    "resourcePackages {} item '{}' references missing file StaticResources/{}/{}",
+                                    ptype,
+                                    item.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                                    ptype,
+                                    item_path
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(base) = rj.value.pointer("/themeCollection/baseTheme") {
+                if base.get("type").and_then(|v| v.as_str()) == Some("SharedResources") {
+                    if let Some(bname) = base.get("name").and_then(|v| v.as_str()) {
+                        let matched = pkgs.iter().any(|pkg| {
+                            pkg.get("type").and_then(|v| v.as_str()) == Some("SharedResources")
+                                && pkg
+                                    .get("items")
+                                    .and_then(|v| v.as_array())
+                                    .is_some_and(|items| {
+                                        items.iter().any(|it| it.get("name").and_then(|v| v.as_str()) == Some(bname))
+                                    })
+                        });
+                        if !matched {
+                            diags.push(Diagnostic {
+                                code: "PBIR_BASE_THEME_UNREGISTERED".into(),
+                                severity: Severity::Error,
+                                file: rj.rel_path.clone(),
+                                line: None,
+                                json_pointer: Some("/themeCollection/baseTheme/name".into()),
+                                message: format!(
+                                    "themeCollection.baseTheme '{}' has type SharedResources but is missing from resourcePackages",
+                                    bname
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(cvs) = rj.value.get("publicCustomVisuals").and_then(|v| v.as_array()) {
+            for cv in cvs {
+                if let Some(s) = cv.as_str() {
+                    custom_visual_ids.insert(s.to_string());
+                }
+            }
+        }
+    }
+
+    // 4. Visual-level Desktop-frown structure checks (tableEx active parity, columnWidth selectors,
+    //    expansionStates integrity, and core visualType catalog check)
+    for page in &report.pages {
+        for vis in &page.visuals {
+            if vis.is_group {
+                continue;
+            }
+            let Some(vobj) = vis.file.value.get("visual") else {
+                continue;
+            };
+
+            // 4a. Unknown core visualType check (skipping registered custom visuals)
+            if !vis.visual_type.is_empty()
+                && !CORE_VISUAL_TYPES.contains(&vis.visual_type.as_str())
+                && !custom_visual_ids.contains(&vis.visual_type)
+            {
+                diags.push(Diagnostic {
+                    code: "PBIR_UNKNOWN_VISUAL_TYPE".into(),
+                    severity: Severity::Warning,
+                    file: vis.file.rel_path.clone(),
+                    line: None,
+                    json_pointer: Some("/visual/visualType".into()),
+                    message: format!(
+                        "visualType '{}' is not a standard Power BI core visual or registered custom visual (Desktop will ask to add a custom visual if misspelled)",
+                        vis.visual_type
+                    ),
+                });
+            }
+
+            // 4b. tableEx / pivotTable / matrix mixed active:true projections
+            if matches!(vis.visual_type.as_str(), "tableEx" | "pivotTable" | "matrix") {
+                if let Some(projs) = vobj
+                    .pointer("/query/queryState/Values/projections")
+                    .and_then(|v| v.as_array())
+                {
+                    if projs.len() >= 2 {
+                        let any_true = projs
+                            .iter()
+                            .any(|p| p.get("active").and_then(|v| v.as_bool()) == Some(true));
+                        let all_true = projs
+                            .iter()
+                            .all(|p| p.get("active").and_then(|v| v.as_bool()) == Some(true));
+                        if any_true && !all_true {
+                            let off: Vec<String> = projs
+                                .iter()
+                                .filter(|p| p.get("active").and_then(|v| v.as_bool()) != Some(true))
+                                .map(|p| {
+                                    p.pointer("/field/Measure/Property")
+                                        .or_else(|| p.pointer("/field/Column/Property"))
+                                        .or_else(|| p.get("queryRef"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("?")
+                                        .to_string()
+                                })
+                                .collect();
+                            diags.push(Diagnostic {
+                                code: "PBIR_TABLEEX_INACTIVE_PROJECTION".into(),
+                                severity: Severity::Error,
+                                file: vis.file.rel_path.clone(),
+                                line: None,
+                                json_pointer: Some("/visual/query/queryState/Values/projections".into()),
+                                message: format!(
+                                    "{} mixes active:true with omitted/false on Values projections ({}) — Desktop unchecks those fields",
+                                    vis.visual_type,
+                                    off.join(", ")
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 4c. columnWidth selector shape validation (e.g. `"total": true` Desktop frown)
+            if let Some(entries) = vobj.pointer("/objects/columnWidth").and_then(|v| v.as_array()) {
+                for (i, entry) in entries.iter().enumerate() {
+                    let Some(sel) = entry.get("selector").and_then(|v| v.as_object()) else {
+                        diags.push(Diagnostic {
+                            code: "PBIR_COLUMN_WIDTH_SELECTOR".into(),
+                            severity: Severity::Error,
+                            file: vis.file.rel_path.clone(),
+                            line: None,
+                            json_pointer: Some(format!("/visual/objects/columnWidth/{i}")),
+                            message: format!("columnWidth[{i}] is missing a selector object"),
+                        });
+                        continue;
+                    };
+                    if let Some(meta) = sel.get("metadata") {
+                        if !meta.is_string() {
+                            diags.push(Diagnostic {
+                                code: "PBIR_COLUMN_WIDTH_SELECTOR".into(),
+                                severity: Severity::Error,
+                                file: vis.file.rel_path.clone(),
+                                line: None,
+                                json_pointer: Some(format!("/visual/objects/columnWidth/{i}/selector/metadata")),
+                                message: format!("columnWidth[{i}].selector.metadata must be a string"),
+                            });
+                        }
+                    }
+                    if let Some(data_val) = sel.get("data") {
+                        let Some(data_arr) = data_val.as_array() else {
+                            diags.push(Diagnostic {
+                                code: "PBIR_COLUMN_WIDTH_SELECTOR".into(),
+                                severity: Severity::Error,
+                                file: vis.file.rel_path.clone(),
+                                line: None,
+                                json_pointer: Some(format!("/visual/objects/columnWidth/{i}/selector/data")),
+                                message: format!("columnWidth[{i}].selector.data must be an array"),
+                            });
+                            continue;
+                        };
+                        for (j, d) in data_arr.iter().enumerate() {
+                            let Some(dobj) = d.as_object() else {
+                                diags.push(Diagnostic {
+                                    code: "PBIR_COLUMN_WIDTH_SELECTOR".into(),
+                                    severity: Severity::Error,
+                                    file: vis.file.rel_path.clone(),
+                                    line: None,
+                                    json_pointer: Some(format!("/visual/objects/columnWidth/{i}/selector/data/{j}")),
+                                    message: format!("columnWidth[{i}].selector.data[{j}] must be an object"),
+                                });
+                                continue;
+                            };
+                            if let Some(tot) = dobj.get("total") {
+                                if !tot.is_array() {
+                                    diags.push(Diagnostic {
+                                        code: "PBIR_COLUMN_WIDTH_SELECTOR".into(),
+                                        severity: Severity::Error,
+                                        file: vis.file.rel_path.clone(),
+                                        line: None,
+                                        json_pointer: Some(format!(
+                                            "/visual/objects/columnWidth/{i}/selector/data/{j}/total"
+                                        )),
+                                        message: format!(
+                                            "columnWidth[{i}].selector.data[{j}].total must be an array of Column objects (got {}) — Desktop rejects boolean/scalar total",
+                                            tot
+                                        ),
+                                    });
+                                }
+                            }
+                            for key in dobj.keys() {
+                                if key != "scopeId" && key != "total" {
+                                    diags.push(Diagnostic {
+                                        code: "PBIR_COLUMN_WIDTH_SELECTOR".into(),
+                                        severity: Severity::Error,
+                                        file: vis.file.rel_path.clone(),
+                                        line: None,
+                                        json_pointer: Some(format!(
+                                            "/visual/objects/columnWidth/{i}/selector/data/{j}/{key}"
+                                        )),
+                                        message: format!(
+                                            "columnWidth[{i}].selector.data[{j}] has unexpected key '{key}' (expected scopeId or total)"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4d. expansionStates integrity (levels[].queryRefs and root.children[].identityValues)
+            if let Some(states) = vobj.get("expansionStates").and_then(|v| v.as_array()) {
+                for (si, st) in states.iter().enumerate() {
+                    if let Some(levels) = st.get("levels").and_then(|v| v.as_array()) {
+                        for (li, lvl) in levels.iter().enumerate() {
+                            let empty = lvl
+                                .get("queryRefs")
+                                .and_then(|v| v.as_array())
+                                .is_none_or(|a| a.is_empty());
+                            if empty {
+                                diags.push(Diagnostic {
+                                    code: "PBIR_EXPANSION_STATE_INVALID".into(),
+                                    severity: Severity::Error,
+                                    file: vis.file.rel_path.clone(),
+                                    line: None,
+                                    json_pointer: Some(format!("/visual/expansionStates/{si}/levels/{li}")),
+                                    message: format!(
+                                        "expansionStates[{si}].levels[{li}] has empty/missing queryRefs"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    if let Some(children) = st.pointer("/root/children").and_then(|v| v.as_array()) {
+                        for (ci, child) in children.iter().enumerate() {
+                            let empty = child
+                                .get("identityValues")
+                                .and_then(|v| v.as_array())
+                                .is_none_or(|a| a.is_empty());
+                            if empty {
+                                diags.push(Diagnostic {
+                                    code: "PBIR_EXPANSION_STATE_INVALID".into(),
+                                    severity: Severity::Error,
+                                    file: vis.file.rel_path.clone(),
+                                    line: None,
+                                    json_pointer: Some(format!(
+                                        "/visual/expansionStates/{si}/root/children/{ci}"
+                                    )),
+                                    message: format!(
+                                        "expansionStates[{si}].root.children[{ci}] has empty/missing identityValues"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

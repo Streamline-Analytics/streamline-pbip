@@ -1,5 +1,6 @@
 use crate::pbir::{VisualPosition, quote_pbir_literal};
 use anyhow::{Result, bail};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 pub const DEFAULT_VISUAL_SCHEMA: &str =
@@ -9,21 +10,123 @@ pub const DEFAULT_PAGE_SCHEMA: &str =
 
 pub const SUPPORTED_VISUAL_TEMPLATES: &[&str] = &[
     "cardVisual",
+    "card",
+    "multiRowCard",
     "kpi",
+    "gauge",
     "pivotTable",
     "tableEx",
     "clusteredBarChart",
     "clusteredColumnChart",
+    "barChart",
+    "columnChart",
+    "hundredPercentStackedBarChart",
+    "hundredPercentStackedColumnChart",
     "lineChart",
+    "areaChart",
+    "stackedAreaChart",
     "lineClusteredColumnComboChart",
+    "lineStackedColumnComboChart",
+    "ribbonChart",
+    "waterfallChart",
+    "funnel",
+    "scatterChart",
+    "pieChart",
+    "donutChart",
+    "treemap",
     "slicer",
     "advancedSlicerVisual",
+    "listSlicer",
+    "textSlicer",
     "textbox",
     "shape",
     "actionButton",
     "pageNavigator",
     "bookmarkNavigator",
+    "image",
 ];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VisualTypeSpec {
+    pub visual_type: &'static str,
+    pub category: &'static str,
+    pub roles: &'static [&'static str],
+    pub default_value_role: Option<&'static str>,
+    pub has_template: bool,
+}
+
+/// Canonical Power BI core visual types and their PBIR `queryState` data roles.
+pub fn visual_type_catalog() -> Vec<VisualTypeSpec> {
+    let entries: &[(&str, &str, &[&str], Option<&str>)] = &[
+        ("cardVisual", "kpi", &["Data", "Tooltips"], Some("Data")),
+        ("card", "kpi", &["Values"], Some("Values")),
+        ("multiRowCard", "kpi", &["Values"], Some("Values")),
+        ("kpi", "kpi", &["Indicator", "TrendAxis", "TargetGoals"], Some("Indicator")),
+        ("gauge", "kpi", &["Y", "MinValue", "MaxValue", "TargetValue", "Tooltips"], Some("Y")),
+        ("pivotTable", "table", &["Rows", "Columns", "Values", "Tooltips"], Some("Values")),
+        ("matrix", "table", &["Rows", "Columns", "Values", "Tooltips"], Some("Values")),
+        ("tableEx", "table", &["Values"], Some("Values")),
+        ("clusteredBarChart", "bar_column", &["Category", "Series", "Y", "Tooltips", "Rows"], Some("Y")),
+        ("clusteredColumnChart", "bar_column", &["Category", "Series", "Y", "Tooltips", "Rows"], Some("Y")),
+        ("barChart", "bar_column", &["Category", "Series", "Y", "Tooltips", "Rows"], Some("Y")),
+        ("columnChart", "bar_column", &["Category", "Series", "Y", "Tooltips", "Rows"], Some("Y")),
+        ("hundredPercentStackedBarChart", "bar_column", &["Category", "Series", "Y", "Tooltips"], Some("Y")),
+        ("hundredPercentStackedColumnChart", "bar_column", &["Category", "Series", "Y", "Tooltips"], Some("Y")),
+        ("lineChart", "line_area", &["Category", "Series", "Y", "Y2", "Tooltips", "Rows"], Some("Y")),
+        ("areaChart", "line_area", &["Category", "Series", "Y", "Tooltips"], Some("Y")),
+        ("stackedAreaChart", "line_area", &["Category", "Series", "Y", "Tooltips"], Some("Y")),
+        ("hundredPercentStackedAreaChart", "line_area", &["Category", "Series", "Y", "Tooltips"], Some("Y")),
+        ("lineClusteredColumnComboChart", "combo", &["Category", "Series", "Y", "Y2", "Tooltips"], Some("Y")),
+        ("lineStackedColumnComboChart", "combo", &["Category", "Series", "Y", "Y2", "Tooltips"], Some("Y")),
+        ("ribbonChart", "combo", &["Category", "Series", "Y", "Tooltips"], Some("Y")),
+        ("waterfallChart", "combo", &["Category", "Breakdown", "Y", "Tooltips"], Some("Y")),
+        ("funnel", "part_to_whole", &["Category", "Y", "Tooltips"], Some("Y")),
+        ("pieChart", "part_to_whole", &["Category", "Y", "Details", "Tooltips"], Some("Y")),
+        ("donutChart", "part_to_whole", &["Category", "Y", "Details", "Tooltips"], Some("Y")),
+        ("treemap", "part_to_whole", &["Group", "Details", "Values", "Tooltips"], Some("Values")),
+        ("scatterChart", "distribution", &["Details", "Series", "X", "Y", "Size", "Play", "Tooltips"], Some("Y")),
+        ("map", "geo", &["Category", "Series", "Size", "Y", "X", "Tooltips"], Some("Size")),
+        ("filledMap", "geo", &["Category", "Series", "Tooltips"], Some("Category")),
+        ("azureMap", "geo", &["Category", "Series", "Size", "Y", "X", "Tooltips"], Some("Size")),
+        ("shapeMap", "geo", &["Category", "Series", "Color", "Tooltips"], Some("Category")),
+        ("slicer", "slicer", &["Values"], Some("Values")),
+        ("advancedSlicerVisual", "slicer", &["Values"], Some("Values")),
+        ("listSlicer", "slicer", &["Values"], Some("Values")),
+        ("textSlicer", "slicer", &["Values"], Some("Values")),
+        ("decompositionTreeVisual", "ai", &["Analyze", "ExplainBy", "Tooltips"], Some("Analyze")),
+        ("keyDriversVisual", "ai", &["Analyze", "ExplainBy", "ExpandBy"], Some("Analyze")),
+        ("aiNarratives", "ai", &["Values"], Some("Values")),
+        ("qnaVisual", "ai", &[], None),
+        ("textbox", "element", &[], None),
+        ("shape", "element", &[], None),
+        ("basicShape", "element", &[], None),
+        ("image", "element", &[], None),
+        ("actionButton", "navigation", &[], None),
+        ("pageNavigator", "navigation", &[], None),
+        ("bookmarkNavigator", "navigation", &[], None),
+        ("powerAutomateButton", "navigation", &["Values"], Some("Values")),
+        ("powerApps", "integration", &["Values"], Some("Values")),
+        ("pythonVisual", "script", &["Values"], Some("Values")),
+        ("scriptVisual", "script", &["Values"], Some("Values")),
+        ("visualGroup", "container", &[], None),
+    ];
+    entries
+        .iter()
+        .map(|(vt, cat, roles, def_role)| VisualTypeSpec {
+            visual_type: vt,
+            category: cat,
+            roles,
+            default_value_role: *def_role,
+            has_template: SUPPORTED_VISUAL_TEMPLATES.contains(vt),
+        })
+        .collect()
+}
+
+pub fn describe_visual_roles(visual_type: &str) -> Option<VisualTypeSpec> {
+    visual_type_catalog()
+        .into_iter()
+        .find(|s| s.visual_type.eq_ignore_ascii_case(visual_type))
+}
 
 pub struct NewVisualSpec<'a> {
     pub id: &'a str,
@@ -53,14 +156,9 @@ pub fn build_visual_template(spec: &NewVisualSpec<'_>) -> Result<Value> {
     });
 
     if let (Some(entity), Some(prop)) = (spec.entity, spec.property) {
-        let bucket = match spec.visual_type {
-            "cardVisual" => "Data",
-            "kpi" => "Indicator",
-            "pivotTable" | "tableEx" | "slicer" | "advancedSlicerVisual" => "Values",
-            "clusteredBarChart" | "clusteredColumnChart" | "lineChart" => "Y",
-            "lineClusteredColumnComboChart" => "ColumnY",
-            _ => "Values",
-        };
+        let bucket = describe_visual_roles(spec.visual_type)
+            .and_then(|s| s.default_value_role)
+            .unwrap_or("Values");
         let field_node = if spec.is_measure {
             json!({
                 "Measure": {
