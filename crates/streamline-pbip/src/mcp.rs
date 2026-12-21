@@ -427,15 +427,16 @@ fn tool_defs() -> Vec<ToolDef> {
                     "path": { "type": "string", "description": "PBIP path (or workspace directory for fleet_audit, or JSON spec path for reconcile)" },
                     "operation": {
                         "type": "string",
-                        "enum": ["direct_lake", "fleet_audit", "warehouse_drift", "reconcile", "sarif"]
+                        "enum": ["direct_lake", "fleet_audit", "warehouse_drift", "reconcile", "sarif", "check_update"]
                     },
                     "warehouse_schema": {
                         "type": "array",
                         "description": "Array of {table, schema?, columns: [{name, data_type}]} for warehouse_drift"
                     },
-                    "offline": { "type": "boolean", "default": false }
+                    "offline": { "type": "boolean", "default": false },
+                    "force": { "type": "boolean", "default": false, "description": "Bypass 24h update-check cache for check_update" }
                 },
-                "required": ["path", "operation"]
+                "required": ["operation"]
             }),
         },
         ToolDef {
@@ -1082,9 +1083,14 @@ async fn handle_tool(
             }
         }
         "pbip_enterprise" => {
+            let op = args.get("operation").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("operation required"))?;
+            if op == "check_update" {
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                let info = crate::update::check_for_update(force).await?;
+                return Ok(serde_json::to_value(info)?);
+            }
             let raw = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("path required"))?;
             let path = check_workspace_boundary(workspace_roots, raw)?;
-            let op = args.get("operation").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("operation required"))?;
             match op {
                 "direct_lake" => {
                     let report = PbirReport::load(&path)?;
@@ -1168,6 +1174,7 @@ pub async fn run_mcp_stdio(workspace_roots: Vec<PathBuf>) -> Result<()> {
     }
     let tools = tool_defs();
     let mut registry = SchemaRegistry::new(false)?;
+    crate::update::spawn_mcp_update_notice();
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
 

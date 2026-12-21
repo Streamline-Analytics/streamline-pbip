@@ -21,6 +21,40 @@ interface ValidationReport {
   diagnostics: ValidationDiagnostic[];
 }
 
+interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  published_at: string;
+  asset_name: string | null;
+  brew_managed: boolean;
+  upgrade_command: string;
+}
+
+function resolvePbipBinary(extensionPath: string, customGlobalPath?: string): string {
+  const trimmed = (customGlobalPath ?? "").trim();
+  if (trimmed && trimmed !== "streamline-pbip") {
+    return trimmed;
+  }
+
+  const exeName = process.platform === "win32" ? "streamline-pbip.exe" : "streamline-pbip";
+  const bundled = path.join(extensionPath, "bin", exeName);
+  if (fs.existsSync(bundled)) {
+    return bundled;
+  }
+
+  const devRelease = path.join(extensionPath, "..", "..", "target", "release", exeName);
+  if (fs.existsSync(devRelease)) {
+    return devRelease;
+  }
+  const devDebug = path.join(extensionPath, "..", "..", "target", "debug", exeName);
+  if (fs.existsSync(devDebug)) {
+    return devDebug;
+  }
+  return exeName;
+}
+
 function isWithinDir(root: string, candidate: string): boolean {
   const rel = path.relative(path.resolve(root), path.resolve(candidate));
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
@@ -61,10 +95,11 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const cfg = vscode.workspace.getConfiguration("streamlinePbip");
   const inspected = cfg.inspect<string>("binaryPath");
-  const binaryPath = inspected?.globalValue ?? inspected?.defaultValue ?? "streamline-pbip";
+  const binaryPath = resolvePbipBinary(context.extensionPath, inspected?.globalValue);
+  const extVersion = String(context.extension.packageJSON?.version ?? "0.2.1");
 
   const output = vscode.window.createOutputChannel("Streamline PBIP");
-  const client = new PbipMcpClient(binaryPath, wsFolder, (msg) => output.append(msg));
+  const client = new PbipMcpClient(binaryPath, wsFolder, (msg) => output.append(msg), extVersion);
   const diagCollection = vscode.languages.createDiagnosticCollection("streamline-pbip");
   context.subscriptions.push(diagCollection, output, { dispose: () => client.dispose() });
 
@@ -280,8 +315,71 @@ export function activate(context: vscode.ExtensionContext): void {
       output.clear();
       output.appendLine(JSON.stringify(res, null, 2));
       output.show(true);
+    }),
+    safeCmd("streamlinePbip.copyMcpConfig", async () => {
+      const snippet = JSON.stringify(
+        {
+          mcpServers: {
+            "streamline-pbip": {
+              command: binaryPath,
+              args: ["mcp"],
+            },
+          },
+        },
+        null,
+        2
+      );
+      await vscode.env.clipboard.writeText(snippet);
+      vscode.window.showInformationMessage(
+        "Copied Streamline PBIP MCP server config to clipboard (paste into Cursor / Claude Code MCP settings)."
+      );
+    }),
+    safeCmd("streamlinePbip.checkUpdates", async () => {
+      await runUpdateCheck(false);
     })
   );
+
+  const UPDATE_LAST_CHECK_KEY = "streamlinePbip.lastUpdateCheckMs.v1";
+  async function runUpdateCheck(silent: boolean): Promise<void> {
+    try {
+      const info = await client.callTool<UpdateInfo>("pbip_enterprise", {
+        operation: "check_update",
+        force: !silent,
+      });
+      await context.globalState.update(UPDATE_LAST_CHECK_KEY, Date.now());
+      if (info.update_available) {
+        const pick = await vscode.window.showInformationMessage(
+          `Streamline PBIP v${info.latest_version} is available (installed: v${info.current_version}).`,
+          "Open Release",
+          "Copy Upgrade Command"
+        );
+        if (pick === "Open Release") {
+          await vscode.env.openExternal(vscode.Uri.parse(info.release_url));
+        } else if (pick === "Copy Upgrade Command") {
+          await vscode.env.clipboard.writeText(info.upgrade_command);
+          vscode.window.showInformationMessage(`Copied: ${info.upgrade_command}`);
+        }
+      } else if (!silent) {
+        vscode.window.showInformationMessage(
+          `Streamline PBIP v${info.current_version} is up to date (latest: v${info.latest_version}).`
+        );
+      }
+    } catch (err) {
+      if (!silent) {
+        vscode.window.showWarningMessage(`Streamline PBIP update check failed: ${String(err)}`);
+      }
+    }
+  }
+
+  const checkOnStartup = vscode.workspace
+    .getConfiguration("streamlinePbip")
+    .get<boolean>("checkUpdatesOnStartup", true);
+  const lastCheck = Number(context.globalState.get(UPDATE_LAST_CHECK_KEY, 0));
+  if (checkOnStartup && Date.now() - lastCheck > 12 * 60 * 60 * 1000) {
+    setTimeout(() => {
+      void runUpdateCheck(true);
+    }, 8000);
+  }
 }
 
 export function deactivate(): void {}

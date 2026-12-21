@@ -1,0 +1,12 @@
+src/**
+tsconfig.json
+node_modules/**
+.vscode/**
+*.ts
+*.vsix
+media/icon.svg
+!dist/**
+!bin/**
+!media/icon.png
+!media/activity-icon.svg
+**/*.map

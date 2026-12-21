@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="36" y1="36" x2="476" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1325"/>
+      <stop offset="100%" stop-color="#13213D"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="36" y1="36" x2="476" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="barAmber" x1="120" y1="252" x2="120" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="barBlue" x1="256" y1="184" x2="256" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="barCyan" x1="356" y1="116" x2="356" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Streamline rounded squircle with cyan border -->
+  <rect x="28" y="28" width="456" height="456" rx="92" fill="url(#bgGrad)" stroke="url(#borderGrad)" stroke-width="18"/>
+
+  <!-- Subtle PBIR wireframe canvas frame -->
+  <rect x="80" y="80" width="352" height="352" rx="34" stroke="#38BDF8" stroke-opacity="0.16" stroke-width="4" stroke-dasharray="12 10"/>
+  <line x1="80" y1="386" x2="432" y2="386" stroke="#38BDF8" stroke-opacity="0.32" stroke-width="6" stroke-linecap="round"/>
+
+  <!-- Ascending Power BI / PBIP bars in exact Streamline brand palette -->
+  <rect x="114" y="254" width="76" height="132" rx="16" fill="url(#barAmber)"/>
+  <rect x="218" y="186" width="76" height="200" rx="16" fill="url(#barBlue)"/>
+  <rect x="322" y="118" width="76" height="268" rx="16" fill="url(#barCyan)"/>
+
+  <!-- Minimal top highlight accents for crisp legibility at small Marketplace sizes -->
+  <rect x="128" y="266" width="48" height="8" rx="4" fill="#FED7AA" fill-opacity="0.55"/>
+  <rect x="232" y="198" width="48" height="8" rx="4" fill="#BFDBFE" fill-opacity="0.55"/>
+  <rect x="336" y="130" width="48" height="8" rx="4" fill="#CFFAFE" fill-opacity="0.65"/>
+</svg>

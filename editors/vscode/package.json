@@ -1,17 +1,30 @@
 {
   "name": "streamline-pbip",
-  "displayName": "Streamline PBIP — Power BI PBIR & TMDL IDE, Wireframe Editor & SQL Drift",
-  "description": "Live Power BI PBIP/PBIR/TMDL diagnostics, hover where-used, one-click quick fixes, interactive SVG page wireframe layout editor, lineage, and SQL warehouse drift checks powered by pure-Rust streamline-pbip.",
-  "version": "0.1.0",
+  "displayName": "Streamline PBIP — Power BI PBIR & TMDL IDE, Wireframe Editor & MCP",
+  "description": "Zero-dependency pure-Rust Power BI PBIP/PBIR/TMDL validator (30+ Desktop-frown rules), live hover where-used, one-click quick fixes, interactive SVG page wireframe editor, BPA, lineage, and 45-op AI MCP server for VS Code & Cursor.",
+  "version": "0.2.1",
   "publisher": "streamline-analytics",
   "license": "MIT",
+  "homepage": "https://github.com/Streamline-Analytics/streamline-pbip",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Streamline-Analytics/streamline-pbip.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Streamline-Analytics/streamline-pbip/issues"
+  },
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#0B1325",
+    "theme": "dark"
+  },
   "engines": {
     "vscode": "^1.96.0"
   },
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
-      "description": "streamline-pbip executes a local Rust binary and requires a trusted workspace."
+      "description": "Streamline PBIP executes a bundled local Rust binary and requires a trusted workspace."
     }
   },
   "categories": [
@@ -19,14 +32,33 @@
     "Linters",
     "Visualization"
   ],
+  "keywords": [
+    "power-bi",
+    "pbip",
+    "pbir",
+    "tmdl",
+    "dax",
+    "microsoft-fabric",
+    "semantic-model",
+    "wireframe",
+    "linter",
+    "bpa",
+    "best-practice-analyzer",
+    "lineage",
+    "mcp",
+    "cursor",
+    "vscode"
+  ],
   "activationEvents": [
     "workspaceContains:**/*.pbip",
-    "workspaceContains:**/definition/report.json"
+    "workspaceContains:**/definition/report.json",
+    "workspaceContains:**/*.tmdl"
   ],
   "main": "./dist/extension.js",
   "scripts": {
     "build": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package --no-dependencies"
   },
   "contributes": {
     "commands": [
@@ -53,6 +85,14 @@
       {
         "command": "streamlinePbip.directLake",
         "title": "Streamline PBIP: Analyze Direct Lake Readiness"
+      },
+      {
+        "command": "streamlinePbip.copyMcpConfig",
+        "title": "Streamline PBIP: Copy MCP Server Config for Cursor / Claude Code"
+      },
+      {
+        "command": "streamlinePbip.checkUpdates",
+        "title": "Streamline PBIP: Check for Updates"
       }
     ],
     "configuration": {
@@ -61,8 +101,8 @@
         "streamlinePbip.binaryPath": {
           "type": "string",
           "scope": "application",
-          "default": "streamline-pbip",
-          "description": "Path to the streamline-pbip Rust binary (application-scoped; cannot be overridden by workspace settings)"
+          "default": "",
+          "description": "Optional custom path to the streamline-pbip Rust binary (leave empty to use the bundled binary or PATH; application-scoped for security)"
         },
         "streamlinePbip.offlineSchemas": {
           "type": "boolean",
@@ -73,6 +113,11 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically validate PBIP/TMDL on save"
+        },
+        "streamlinePbip.checkUpdatesOnStartup": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check GitHub Releases at most once every 12 hours for newer streamline-pbip versions"
         }
       }
     }

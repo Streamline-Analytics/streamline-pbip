@@ -1,6 +1,7 @@
 #![recursion_limit = "512"]
 
 mod mcp;
+mod update;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -229,6 +230,15 @@ enum Cmd {
         /// Optional workspace directory boundary (repeatable; rejects paths outside all listed roots)
         #[arg(long = "workspace-root")]
         workspace_roots: Vec<PathBuf>,
+    },
+    /// Check for or install the latest streamline-pbip release (SHA-256 verified)
+    Update {
+        /// Check for updates without modifying the installed binary
+        #[arg(long)]
+        check: bool,
+        /// Force reinstall even if already on the latest version or Homebrew-managed
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -831,9 +841,38 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
+    let is_mcp_or_update = matches!(cli.cmd, Cmd::Mcp { .. } | Cmd::Update { .. });
+    let is_offline = match &cli.cmd {
+        Cmd::Validate { offline, .. } | Cmd::Schema { offline, .. } => *offline,
+        _ => false,
+    };
+    let is_machine_output = cli.json
+        || matches!(
+            &cli.cmd,
+            Cmd::Validate { format, .. }
+                if format.eq_ignore_ascii_case("json") || format.eq_ignore_ascii_case("sarif")
+        );
+
+    let code = run_cmd(cli).await?;
+    if !is_mcp_or_update {
+        update::maybe_print_cli_update_notice(is_machine_output, is_offline).await;
+    }
+    Ok(code)
+}
+
+async fn run_cmd(cli: Cli) -> Result<ExitCode> {
     match cli.cmd {
         Cmd::Mcp { workspace_roots } => {
             mcp::run_mcp_stdio(workspace_roots).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Update { check, force } => {
+            let res = update::perform_self_update(check, force).await?;
+            if cli.json {
+                write_stdout_line(&serde_json::to_string_pretty(&res)?);
+            } else {
+                write_stdout_line(&res.message);
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Validate {

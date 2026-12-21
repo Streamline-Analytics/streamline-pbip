@@ -22,7 +22,8 @@ export class PbipMcpClient {
   constructor(
     private readonly binaryPath: string,
     private readonly workspaceRoot: string,
-    private readonly logStderr?: (msg: string) => void
+    private readonly logStderr?: (msg: string) => void,
+    private readonly clientVersion = "0.2.1"
   ) {}
 
   private rejectAllPending(reason: string): void {
@@ -103,7 +104,7 @@ export class PbipMcpClient {
       this.rawRpc("initialize", {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "streamline-pbip-vscode", version: "0.1.0" },
+        clientInfo: { name: "streamline-pbip-vscode", version: this.clientVersion },
       })
         .then(() => {
           child.stdin.write(

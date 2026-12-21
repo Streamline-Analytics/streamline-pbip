@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -18,31 +19,60 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             asset: streamline-pbip-macos-arm64.tar.gz
+            vsix_target: darwin-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: streamline-pbip-macos-x64.tar.gz
+            vsix_target: darwin-x64
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: streamline-pbip-linux-x64.tar.gz
+            vsix_target: linux-x64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: streamline-pbip-linux-arm64.tar.gz
+            vsix_target: linux-arm64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: streamline-pbip-windows-x64.zip
+            vsix_target: win32-x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} --bin streamline-pbip
-      - name: Package Unix archive
-        if: runner.os != 'Windows'
+      - name: Sign macOS binary (Developer ID, optional)
+        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/streamline-pbip" dist/
-          tar -czf "${{ matrix.asset }}" -C dist streamline-pbip
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            CERT_PATH="$RUNNER_TEMP/cert.p12"
+            echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH"
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "target/${{ matrix.target }}/release/streamline-pbip"
+            codesign --verify --verbose=2 "target/${{ matrix.target }}/release/streamline-pbip"
+            rm -f "$CERT_PATH"
+          else
+            echo "APPLE_CERTIFICATE not set; keeping standard ad-hoc macOS signature."
+          fi
       - name: Sign Windows binary (Azure Artifact Signing)
         if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
         uses: azure/artifact-signing-action@v2
@@ -59,25 +89,51 @@ jobs:
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
-      - name: Package Windows archive
+      - name: Package Unix CLI archive & VSIX
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/streamline-pbip" dist/
+          tar -czf "${{ matrix.asset }}" -C dist streamline-pbip
+          cd editors/vscode
+          npm ci && npm run build
+          mkdir -p bin
+          cp "../../target/${{ matrix.target }}/release/streamline-pbip" bin/streamline-pbip
+          chmod +x bin/streamline-pbip
+          npx -y @vscode/vsce package --no-dependencies --target "${{ matrix.vsix_target }}" -o "../../streamline-pbip-${{ matrix.vsix_target }}.vsix"
+      - name: Package Windows CLI archive & VSIX
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/streamline-pbip.exe" dist/
-          Compress-Archive -Path dist/streamline-pbip.exe -DestinationPath "${{ matrix.asset }}"
-      - name: Upload build artifact
+          Compress-Archive -Path dist/streamline-pbip.exe -DestinationPath "${{ matrix.asset }}" -Force
+          Set-Location editors/vscode
+          npm ci
+          npm run build
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          Copy-Item "../../target/${{ matrix.target }}/release/streamline-pbip.exe" "bin/streamline-pbip.exe"
+          npx -y @vscode/vsce package --no-dependencies --target "${{ matrix.vsix_target }}" -o "../../streamline-pbip-${{ matrix.vsix_target }}.vsix"
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
+          name: release-${{ matrix.vsix_target }}
+          path: |
+            ${{ matrix.asset }}
+            streamline-pbip-${{ matrix.vsix_target }}.vsix
 
   publish:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -86,7 +142,107 @@ jobs:
         run: |
           cd release-assets
           sha256sum * > SHA256SUMS.txt
+      - name: Sign & Attest Release Artifacts (Sigstore / SLSA Provenance)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/*.vsix
+            release-assets/SHA256SUMS.txt
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: release-assets/*
+      - name: Publish VSIXs to VS Code Marketplace & Open VSX (Cursor)
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          for vsix in release-assets/*.vsix; do
+            if [ -n "$VSCE_PAT" ]; then
+              npx -y @vscode/vsce publish --packagePath "$vsix" -p "$VSCE_PAT" || true
+            fi
+            if [ -n "$OVSX_PAT" ]; then
+              npx -y ovsx create-namespace streamline-analytics -p "$OVSX_PAT" || true
+              npx -y ovsx publish "$vsix" -p "$OVSX_PAT" || true
+            fi
+          done
+
+  update-homebrew:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update Streamline-Analytics/homebrew-tap Formula
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping automatic Homebrew tap update."
+            exit 0
+          fi
+          VER="${TAG#v}"
+          BASE="https://github.com/Streamline-Analytics/streamline-pbip/releases/download/${TAG}"
+
+          get_sha() {
+            curl -fsSL "${BASE}/$1" | sha256sum | awk '{print $1}'
+          }
+
+          MAC_ARM_SHA=$(get_sha "streamline-pbip-macos-arm64.tar.gz")
+          MAC_X64_SHA=$(get_sha "streamline-pbip-macos-x64.tar.gz")
+          LIN_ARM_SHA=$(get_sha "streamline-pbip-linux-arm64.tar.gz")
+          LIN_X64_SHA=$(get_sha "streamline-pbip-linux-x64.tar.gz")
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Streamline-Analytics/homebrew-tap.git" tap
+          cd tap
+          mkdir -p Formula
+
+          cat > Formula/streamline-pbip.rb <<EOF
+          class StreamlinePbip < Formula
+            desc "Pure-Rust Power BI PBIP/PBIR/TMDL validator, linter, atomic editor, and MCP server"
+            homepage "https://github.com/Streamline-Analytics/streamline-pbip"
+            version "${VER}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/Streamline-Analytics/streamline-pbip/releases/download/v#{version}/streamline-pbip-macos-arm64.tar.gz"
+                sha256 "${MAC_ARM_SHA}"
+              else
+                url "https://github.com/Streamline-Analytics/streamline-pbip/releases/download/v#{version}/streamline-pbip-macos-x64.tar.gz"
+                sha256 "${MAC_X64_SHA}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/Streamline-Analytics/streamline-pbip/releases/download/v#{version}/streamline-pbip-linux-arm64.tar.gz"
+                sha256 "${LIN_ARM_SHA}"
+              else
+                url "https://github.com/Streamline-Analytics/streamline-pbip/releases/download/v#{version}/streamline-pbip-linux-x64.tar.gz"
+                sha256 "${LIN_X64_SHA}"
+              end
+            end
+
+            def install
+              bin.install "streamline-pbip"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/streamline-pbip --version")
+            end
+          end
+          EOF
+
+          git config user.name "streamline-analytics-bot"
+          git config user.email "bot@streamlineanalytics.ai"
+          git add Formula/streamline-pbip.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "Release streamline-pbip v${VER}"
+            git push origin HEAD:main
+          fi

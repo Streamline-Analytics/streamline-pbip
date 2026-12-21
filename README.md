@@ -41,9 +41,31 @@ Clean-room, **MIT-licensed**, pure-Rust Power BI **PBIP / PBIR / TMDL** validato
 
 ---
 
+## Install & Update
+
+### Homebrew (macOS & Linux)
+```bash
+brew install streamline-analytics/tap/streamline-pbip
+brew upgrade streamline-pbip
+```
+
+### VS Code & Cursor Extension
+Install **Streamline PBIP** (`streamline-analytics.streamline-pbip`) from the VS Code Marketplace or Open VSX (Cursor / Antigravity) — the native Rust binary is bundled inside the extension for zero-setup diagnostics, hover where-used, interactive SVG wireframes, and one-click MCP config copy.
+
+### Prebuilt Binary & Self-Update
+Download from [GitHub Releases](https://github.com/Streamline-Analytics/streamline-pbip/releases/latest) (macOS ARM64/x64, Linux x64/ARM64, Windows x64 signed), then stay up to date with SHA-256 verified self-updates:
+
+```bash
+streamline-pbip update --check   # check latest GitHub release
+streamline-pbip update           # download, SHA-256 verify, and replace binary
+```
+
+Interactive CLI runs check GitHub Releases at most once every 24h (cached in `~/.cache/streamline-pbip/update-check.json`, skipped automatically for `--json`, `--format sarif`, `--offline`, `CI=true`, or `STREAMLINE_PBIP_NO_UPDATE_CHECK=1`).
+
 ## Quick Start
 
 ```bash
+# Or build from source
 cargo build --release
 
 # Validate PBIP + TMDL (text, JSON, or SARIF 2.1.0)
