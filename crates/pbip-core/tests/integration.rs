@@ -264,7 +264,7 @@ async fn phase2_intelligence_wireframes_rename_and_blueprints() {
     assert_eq!(sw.modified_files.len(), 3);
 
     let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
-    let sp = lineage_docs::space_page_visuals(&report, "Executive Summary", 12.0, false).unwrap();
+    let sp = lineage_docs::space_page_visuals(&report, "Executive Summary", 12.0, false, false).unwrap();
     assert_eq!(sp.gap_px, 12.0);
 }
 
@@ -740,4 +740,117 @@ async fn images_bookmarks_theme_push_extensions_and_schema_upgrade_flow() {
         report.find_visual(Some("Executive Summary"), "vis001").unwrap().file.schema_url.as_deref(),
         Some("https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.13.0/schema.json")
     );
+}
+
+#[test]
+fn minimal_diff_preserve_order_release_prefix_and_space_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    scaffold_synthetic_pbip(dir.path());
+
+    // 1. Overwrite vis001 with explicit non-alphabetical Desktop key order and older $schema (2.5.0)
+    let vis_path = dir
+        .path()
+        .join("Demo.Report/definition/pages/page001/visuals/vis001/visual.json");
+    let raw_vis = "{\r\n  \"$schema\": \"https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.5.0/schema.json\",\r\n  \"name\": \"vis001\",\r\n  \"position\": {\r\n    \"x\": 24,\r\n    \"y\": 96,\r\n    \"z\": 1000,\r\n    \"height\": 140,\r\n    \"width\": 260\r\n  },\r\n  \"visual\": {\r\n    \"visualType\": \"cardVisual\"\r\n  }\r\n}\r\n";
+    fs::write(&vis_path, raw_vis).unwrap();
+
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    edit::move_resize_visual(&report, Some("Executive Summary"), "vis001", Some(26.0), None, None, None, None).unwrap();
+    let after = fs::read_to_string(&vis_path).unwrap();
+    // Exact key order preserved, older $schema untouched, no drillFilterOtherVisuals injected, integer 26 (not 26.0)
+    assert!(after.contains("/2.5.0/schema.json"), "must not bump $schema: {after}");
+    assert!(!after.contains("drillFilterOtherVisuals"), "must not inject drillFilterOtherVisuals: {after}");
+    assert!(after.contains("\"x\": 26,"), "whole coord should stay integer: {after}");
+    let i_schema = after.find("\"$schema\"").unwrap();
+    let i_name = after.find("\"name\"").unwrap();
+    let i_pos = after.find("\"position\"").unwrap();
+    let i_vis = after.find("\"visual\"").unwrap();
+    assert!(i_schema < i_name && i_name < i_pos && i_pos < i_vis, "top-level key order must be preserved");
+    let i_z = after.find("\"z\"").unwrap();
+    let i_h = after.find("\"height\"").unwrap();
+    let i_w = after.find("\"width\"").unwrap();
+    assert!(i_z < i_h && i_h < i_w, "position key order must be preserved");
+
+    // 2. bump_release preserves absence of `v` prefix when TMDL Version has no `v`
+    let tmdl_path = dir.path().join("Demo.SemanticModel/definition/tables/Sales.tmdl");
+    let tmdl_orig = fs::read_to_string(&tmdl_path).unwrap();
+    let tmdl_no_v = tmdl_orig.replace("\"v1.0.0\"", "\"1.13\"");
+    fs::write(&tmdl_path, tmdl_no_v).unwrap();
+
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let model = TmdlModel::load(report.semantic_model_dir.as_deref().unwrap()).unwrap();
+    let rel = edit::bump_release(&report, Some(&model), "1.14", "No v-prefix bump", false).unwrap();
+    assert_eq!(rel.version, "1.14");
+    let tmdl_after = fs::read_to_string(&tmdl_path).unwrap();
+    assert!(tmdl_after.contains("\"1.14\"") && !tmdl_after.contains("\"v1.14\""), "should not inject v prefix: {tmdl_after}");
+
+    // And preserves `v` prefix when TMDL Version already has `v`
+    fs::write(&tmdl_path, tmdl_orig.replace("\"v1.0.0\"", "\"v3.44\"")).unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let model = TmdlModel::load(report.semantic_model_dir.as_deref().unwrap()).unwrap();
+    let rel_v = edit::bump_release(&report, Some(&model), "3.45", "Preserve v-prefix", false).unwrap();
+    assert_eq!(rel_v.version, "v3.45");
+    let tmdl_after_v = fs::read_to_string(&tmdl_path).unwrap();
+    assert!(tmdl_after_v.contains("\"v3.45\""), "should preserve existing v prefix: {tmdl_after_v}");
+
+    // 3. space --fit scales visual widths & heights proportionally to fill 1280x720 canvas cleanly
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    // Add header strip (0,0,1280,64), a second card beside vis001 on row 1, and a table on row 2
+    edit::create_visual(
+        &report,
+        "Executive Summary",
+        "textbox",
+        VisualPosition { x: 0.0, y: 0.0, z: 5000.0, width: 1280.0, height: 64.0, tab_order: Some(0) },
+        None,
+        None,
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let row1_b = edit::create_visual(
+        &report,
+        "Executive Summary",
+        "cardVisual",
+        VisualPosition { x: 320.0, y: 96.0, z: 1001.0, width: 260.0, height: 140.0, tab_order: Some(2) },
+        Some("Sales"),
+        Some("Sales"),
+        Some("Net Revenue"),
+        true,
+        None,
+    )
+    .unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let row2 = edit::create_visual(
+        &report,
+        "Executive Summary",
+        "tableEx",
+        VisualPosition { x: 24.0, y: 260.0, z: 1002.0, width: 600.0, height: 280.0, tab_order: Some(3) },
+        Some("Detail"),
+        Some("Sales"),
+        Some("Amount"),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let fit_out = pbip_core::lineage_docs::space_page_visuals(&report, "Executive Summary", 10.0, false, true).unwrap();
+    assert!(fit_out.fit);
+    assert_eq!(fit_out.overflow_skipped, 0);
+    assert!(fit_out.visuals_adjusted >= 3);
+
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let v1 = report.find_visual(Some("Executive Summary"), "vis001").unwrap();
+    let v2 = report.find_visual(Some("Executive Summary"), row1_b.created_id.as_deref().unwrap()).unwrap();
+    let v3 = report.find_visual(Some("Executive Summary"), row2.created_id.as_deref().unwrap()).unwrap();
+    // Row 1 spans x=10 to x+w=1270 with 10px gap
+    assert!((v1.position.x - 10.0).abs() < 0.1);
+    assert!(((v2.position.x - (v1.position.x + v1.position.width)) - 10.0).abs() < 0.1);
+    assert!(((v2.position.x + v2.position.width) - 1270.0).abs() < 0.1);
+    // Row 2 spans x=10 to 1270 and bottom edge lands at 710 (720 - 10)
+    assert!((v3.position.x - 10.0).abs() < 0.1);
+    assert!(((v3.position.x + v3.position.width) - 1270.0).abs() < 0.1);
+    assert!(((v3.position.y + v3.position.height) - 710.0).abs() < 0.1);
 }

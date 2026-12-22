@@ -80,6 +80,16 @@ fn ensure_slot_properties<'a>(
         .ok_or_else(|| anyhow!("{container_key}.{slot_key}[0].properties is not a JSON object"))
 }
 
+/// Serialize a finite coordinate cleanly: emit an integer JSON number when whole (e.g. `10`
+/// instead of `10.0`) so diffs against Power BI Desktop saves stay minimal.
+pub fn json_coord(v: f64) -> Value {
+    if v.is_finite() && v.fract() == 0.0 && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&v) {
+        json!(v as i64)
+    } else {
+        json!(v)
+    }
+}
+
 pub fn move_resize_visual(
     report: &PbirReport,
     page_hint: Option<&str>,
@@ -99,19 +109,19 @@ pub fn move_resize_visual(
         .and_then(|v| v.as_object_mut())
         .ok_or_else(|| anyhow!("Visual '{}' missing 'position' object", vis.id))?;
     if let Some(v) = x {
-        pos.insert("x".into(), json!(require_finite(v, "x")?));
+        pos.insert("x".into(), json_coord(require_finite(v, "x")?));
     }
     if let Some(v) = y {
-        pos.insert("y".into(), json!(require_finite(v, "y")?));
+        pos.insert("y".into(), json_coord(require_finite(v, "y")?));
     }
     if let Some(v) = width {
-        pos.insert("width".into(), json!(require_positive_finite(v, "width")?));
+        pos.insert("width".into(), json_coord(require_positive_finite(v, "width")?));
     }
     if let Some(v) = height {
-        pos.insert("height".into(), json!(require_positive_finite(v, "height")?));
+        pos.insert("height".into(), json_coord(require_positive_finite(v, "height")?));
     }
     if let Some(v) = z {
-        pos.insert("z".into(), json!(require_finite(v, "z")?));
+        pos.insert("z".into(), json_coord(require_finite(v, "z")?));
     }
     write_json_atomic(&report.root_dir, &vis.file.path, &val, vis.file.meta)?;
     Ok(EditOutcome {
@@ -221,8 +231,8 @@ pub fn align_visuals(
     for (v, (nx, ny)) in targets.iter().zip(new_coords) {
         let mut val = v.file.value.clone();
         if let Some(pos) = val.get_mut("position").and_then(|p| p.as_object_mut()) {
-            pos.insert("x".into(), json!(nx));
-            pos.insert("y".into(), json!(ny));
+            pos.insert("x".into(), json_coord(nx));
+            pos.insert("y".into(), json_coord(ny));
         }
         write_json_atomic(&report.root_dir, &v.file.path, &val, v.file.meta)?;
         modified.push(v.file.rel_path.clone());
@@ -673,11 +683,87 @@ pub fn bump_release(
 ) -> Result<ReleaseOutcome> {
     static STRICT_VER: OnceLock<Regex> = OnceLock::new();
     let strict_re = STRICT_VER.get_or_init(|| Regex::new(r"^\d+\.\d+(?:\.\d+)?$").unwrap());
-    let clean_ver = new_version.trim().trim_start_matches(['v', 'V']);
+    let trimmed_ver = new_version.trim();
+    let explicit_v = trimmed_ver.starts_with(['v', 'V']);
+    let clean_ver = trimmed_ver.trim_start_matches(['v', 'V']);
     if !strict_re.is_match(clean_ver) {
         bail!("Invalid version {new_version:?} (expected semver like 1.2.0 or 3.10)");
     }
-    let display_ver = format!("v{clean_ver}");
+
+    // Detect whether this report's existing Version measure or Release Notes use a `v` prefix
+    // (e.g. Northcott uses `"v3.44"`, while Vanguard uses `"1.13"` without a `v` prefix).
+    let ver_re = Regex::new(r#""([vV]?)(\d+\.\d+(?:\.\d+)?)""#)?;
+    let mut detected_v_prefix: Option<bool> = None;
+    if let Some(m) = model {
+        if let Some(meas) = m
+            .find_measure_anywhere("Version")
+            .or_else(|| m.find_measure_anywhere("Report Version"))
+        {
+            if let Some(tbl) = m.tables.iter().find(|t| t.name == meas.table) {
+                if let Ok((text, _)) = read_text_confined(&report.root_dir, &tbl.file, MAX_TEXT_FILE_BYTES) {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let start = meas.line.saturating_sub(1);
+                    if start < lines.len() {
+                        let decl_indent = lines[start]
+                            .bytes()
+                            .take_while(|&b| b == b'\t' || b == b' ')
+                            .count();
+                        for (offset, line) in lines[start..].iter().enumerate() {
+                            if offset > 0 {
+                                let tr = line.trim();
+                                let ind = line.bytes().take_while(|&b| b == b'\t' || b == b' ').count();
+                                if !tr.is_empty()
+                                    && (ind <= decl_indent
+                                        || tr.starts_with("formatString:")
+                                        || tr.starts_with("lineageTag:")
+                                        || tr.starts_with("annotation ")
+                                        || tr.starts_with("displayFolder:"))
+                                {
+                                    break;
+                                }
+                            }
+                            if let Some(caps) = ver_re.captures(line) {
+                                detected_v_prefix = Some(!caps[1].is_empty());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if detected_v_prefix.is_none() {
+        let note_ver_re = Regex::new(r"(?:^|[\s•\-])([vV]?)(\d+\.\d+(?:\.\d+)?)\b")?;
+        if let Some(ip) = report.pages.iter().find(|p| is_info_page_name(&p.display_name)) {
+            'outer: for vis in &ip.visuals {
+                if vis.visual_type != "textbox" {
+                    continue;
+                }
+                if let Some(paras) = vis
+                    .file
+                    .value
+                    .pointer("/visual/objects/general/0/properties/paragraphs")
+                    .and_then(|v| v.as_array())
+                {
+                    for p in paras.iter().skip(1) {
+                        if let Some(s) = p.pointer("/textRuns/0/value").and_then(|v| v.as_str()) {
+                            if let Some(caps) = note_ver_re.captures(s) {
+                                detected_v_prefix = Some(!caps[1].is_empty());
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let use_v = explicit_v || detected_v_prefix.unwrap_or(false);
+    let display_ver = if use_v {
+        format!("v{clean_ver}")
+    } else {
+        clean_ver.to_string()
+    };
     let today = Local::now().format("%Y-%m-%d").to_string();
 
     let mut modified = Vec::new();
@@ -692,7 +778,6 @@ pub fn bump_release(
         {
             if let Some(tbl) = m.tables.iter().find(|t| t.name == meas.table) {
                 let (text, meta) = read_text_confined(&report.root_dir, &tbl.file, MAX_TEXT_FILE_BYTES)?;
-                let ver_re = Regex::new(r#""[vV]?\d+\.\d+(?:\.\d+)?""#)?;
                 let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
                 let start = meas.line.saturating_sub(1);
                 if start < lines.len() {

@@ -410,6 +410,7 @@ fn tool_defs() -> Vec<ToolDef> {
                     "dark_mode": { "type": "boolean", "default": true },
                     "base_ref": { "type": "string", "default": "HEAD" },
                     "gap_px": { "type": "number", "default": 12.0 },
+                    "fit": { "type": "boolean", "default": false, "description": "For space: proportionally scale visual widths & heights to fill the page canvas cleanly" },
                     "visual_a": { "type": "string" },
                     "visual_b": { "type": "string" },
                     "label_a": { "type": "string" },
@@ -1069,7 +1070,8 @@ async fn handle_tool(
                     let pq = args.get("page").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("page required"))?;
                     let gap = args.get("gap_px").and_then(|v| v.as_f64()).unwrap_or(12.0);
                     let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
-                    Ok(serde_json::to_value(lineage_docs::space_page_visuals(&report, pq, gap, dry_run)?)?)
+                    let fit = args.get("fit").and_then(|v| v.as_bool()).unwrap_or(false);
+                    Ok(serde_json::to_value(lineage_docs::space_page_visuals(&report, pq, gap, dry_run, fit)?)?)
                 }
                 "bookmark_switch" => {
                     let pq = args.get("page").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("page required"))?;

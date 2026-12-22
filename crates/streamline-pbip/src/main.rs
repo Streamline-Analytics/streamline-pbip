@@ -178,6 +178,9 @@ enum Cmd {
         page: String,
         #[arg(long, default_value_t = 12.0)]
         gap: f64,
+        /// Proportionally scale visual widths and heights to fill the available page canvas
+        #[arg(long)]
+        fit: bool,
         #[arg(long)]
         apply: bool,
     },
@@ -1444,9 +1447,9 @@ async fn run_cmd(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Space { path, page, gap, apply } => {
+        Cmd::Space { path, page, gap, fit, apply } => {
             let report = PbirReport::load(&path)?;
-            let out = lineage_docs::space_page_visuals(&report, &page, gap, !apply)?;
+            let out = lineage_docs::space_page_visuals(&report, &page, gap, !apply, fit)?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(ExitCode::SUCCESS)
         }

@@ -275,6 +275,7 @@ pub struct SpacingOutcome {
     pub page: String,
     pub gap_px: f64,
     pub dry_run: bool,
+    pub fit: bool,
     pub header_bottom_y: f64,
     pub visuals_adjusted: usize,
     pub overflow_skipped: usize,
@@ -284,12 +285,15 @@ pub struct SpacingOutcome {
 /// Structure-aware uniform spacing reflow:
 /// - Skips decorative backdrop shapes/images that sit behind data visuals
 /// - Clusters rows by strict mutual vertical overlap (>= 50% of min height) with no horizontal overlap
+/// - When `fit` is true, proportionally scales visual widths per row and row heights across the
+///   available page canvas so visuals fill cleanly edge-to-edge with uniform `gap_px` margins/gaps.
 /// - Refuses to push visuals off-canvas or write non-finite coordinates
 pub fn space_page_visuals(
     report: &PbirReport,
     page_query: &str,
     gap_px: f64,
     dry_run: bool,
+    fit: bool,
 ) -> Result<SpacingOutcome> {
     if !gap_px.is_finite() || !(2.0..=64.0).contains(&gap_px) {
         bail!("gap_px must be a finite number between 2 and 64");
@@ -368,42 +372,115 @@ pub fn space_page_visuals(
     let mut adjusted = 0usize;
     let mut overflow_skipped = 0usize;
 
-    for row in &mut rows {
-        row.sort_by(|a, b| a.position.x.total_cmp(&b.position.x));
-        let row_left = row[0].position.x.max(gap_px);
-        let mut cur_x = row_left;
-        let mut max_h = 0.0f64;
-        for v in row.iter() {
-            let nx = ((cur_x * 100.0).round() / 100.0).max(0.0);
-            let ny = ((cur_y * 100.0).round() / 100.0).max(0.0);
-            if nx + v.position.width > page.width + 2.0 || ny + v.position.height > page.height + 2.0 {
-                overflow_skipped += 1;
+    if fit && !rows.is_empty() {
+        let margin = gap_px;
+        let avail_w = (page.width - 2.0 * margin).max(0.0);
+        let row_count = rows.len();
+        let total_v_gaps = ((row_count.saturating_sub(1)) as f64) * gap_px;
+        let avail_h = (page.height - cur_y - margin - total_v_gaps).max(0.0);
+        let orig_row_heights: Vec<f64> = rows
+            .iter()
+            .map(|r| r.iter().map(|v| v.position.height).fold(0.0f64, f64::max))
+            .collect();
+        let sum_row_h: f64 = orig_row_heights.iter().sum();
+
+        for (r_idx, row) in rows.iter_mut().enumerate() {
+            row.sort_by(|a, b| a.position.x.total_cmp(&b.position.x));
+            let orig_rh = orig_row_heights[r_idx].max(1.0);
+            let row_h = if avail_h > 0.0 && sum_row_h > 0.0 {
+                if r_idx + 1 == row_count {
+                    (((page.height - margin - cur_y) * 100.0).round() / 100.0).max(1.0)
+                } else {
+                    (((orig_rh / sum_row_h) * avail_h * 100.0).round() / 100.0).max(1.0)
+                }
+            } else {
+                orig_rh
+            };
+
+            let n = row.len();
+            let row_avail_w = (avail_w - ((n.saturating_sub(1)) as f64) * gap_px).max(0.0);
+            let sum_w: f64 = row.iter().map(|v| v.position.width).sum();
+            let mut cur_x = margin;
+
+            for (v_idx, v) in row.iter().enumerate() {
+                let nx = ((cur_x * 100.0).round() / 100.0).max(0.0);
+                let ny = ((cur_y * 100.0).round() / 100.0).max(0.0);
+                let nw = if row_avail_w > 0.0 && sum_w > 0.0 {
+                    if v_idx + 1 == n {
+                        (((page.width - margin - nx) * 100.0).round() / 100.0).max(1.0)
+                    } else {
+                        (((v.position.width / sum_w) * row_avail_w * 100.0).round() / 100.0).max(1.0)
+                    }
+                } else {
+                    v.position.width
+                };
+                let nh = if (orig_rh - v.position.height).abs() <= orig_rh * 0.05 {
+                    row_h
+                } else {
+                    (((v.position.height / orig_rh) * row_h * 100.0).round() / 100.0).max(1.0)
+                };
+
+                if (nx - v.position.x).abs() > 0.5
+                    || (ny - v.position.y).abs() > 0.5
+                    || (nw - v.position.width).abs() > 0.5
+                    || (nh - v.position.height).abs() > 0.5
+                {
+                    adjusted += 1;
+                    modified_files.push(v.file.rel_path.clone());
+                    if !dry_run {
+                        let mut val = v.file.value.clone();
+                        if let Some(pos) = val.get_mut("position").and_then(|p| p.as_object_mut()) {
+                            pos.insert("x".into(), crate::edit::json_coord(nx));
+                            pos.insert("y".into(), crate::edit::json_coord(ny));
+                            pos.insert("width".into(), crate::edit::json_coord(nw));
+                            pos.insert("height".into(), crate::edit::json_coord(nh));
+                        }
+                        write_json_atomic(&report.root_dir, &v.file.path, &val, v.file.meta)?;
+                    }
+                }
+                cur_x = nx + nw + gap_px;
+            }
+            cur_y = ((cur_y + row_h + gap_px) * 100.0).round() / 100.0;
+        }
+    } else {
+        for row in &mut rows {
+            row.sort_by(|a, b| a.position.x.total_cmp(&b.position.x));
+            let row_left = row[0].position.x.max(gap_px);
+            let mut cur_x = row_left;
+            let mut max_h = 0.0f64;
+            for v in row.iter() {
+                let nx = ((cur_x * 100.0).round() / 100.0).max(0.0);
+                let ny = ((cur_y * 100.0).round() / 100.0).max(0.0);
+                if nx + v.position.width > page.width + 2.0 || ny + v.position.height > page.height + 2.0 {
+                    overflow_skipped += 1;
+                    cur_x += v.position.width + gap_px;
+                    max_h = max_h.max(v.position.height);
+                    continue;
+                }
+                if (nx - v.position.x).abs() > 0.5 || (ny - v.position.y).abs() > 0.5 {
+                    adjusted += 1;
+                    modified_files.push(v.file.rel_path.clone());
+                    if !dry_run {
+                        let mut val = v.file.value.clone();
+                        if let Some(pos) = val.get_mut("position").and_then(|p| p.as_object_mut()) {
+                            pos.insert("x".into(), crate::edit::json_coord(nx));
+                            pos.insert("y".into(), crate::edit::json_coord(ny));
+                        }
+                        write_json_atomic(&report.root_dir, &v.file.path, &val, v.file.meta)?;
+                    }
+                }
                 cur_x += v.position.width + gap_px;
                 max_h = max_h.max(v.position.height);
-                continue;
             }
-            if (nx - v.position.x).abs() > 0.5 || (ny - v.position.y).abs() > 0.5 {
-                adjusted += 1;
-                modified_files.push(v.file.rel_path.clone());
-                if !dry_run {
-                    let mut val = v.file.value.clone();
-                    if let Some(pos) = val.get_mut("position").and_then(|p| p.as_object_mut()) {
-                        pos.insert("x".into(), json!(nx));
-                        pos.insert("y".into(), json!(ny));
-                    }
-                    write_json_atomic(&report.root_dir, &v.file.path, &val, v.file.meta)?;
-                }
-            }
-            cur_x += v.position.width + gap_px;
-            max_h = max_h.max(v.position.height);
+            cur_y += max_h + gap_px;
         }
-        cur_y += max_h + gap_px;
     }
 
     Ok(SpacingOutcome {
         page: page.display_name.clone(),
         gap_px,
         dry_run,
+        fit,
         header_bottom_y: header_bottom,
         visuals_adjusted: adjusted,
         overflow_skipped,
