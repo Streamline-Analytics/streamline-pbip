@@ -8,7 +8,7 @@ use crate::tmdl::{
 use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct DaxRef {
@@ -111,6 +111,150 @@ pub fn extract_dax_refs(dax: &str) -> Vec<DaxRef> {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Strip DAX comments (`//`, `--`, `/* ... */`) while preserving string literals.
+fn strip_dax_comments(dax: &str) -> String {
+    let bytes = dax.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(len);
+    while i < len {
+        let b = bytes[i];
+        if i + 1 < len && ((b == b'/' && bytes[i + 1] == b'/') || (b == b'-' && bytes[i + 1] == b'-')) {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if i + 1 < len && b == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            out.push(' ');
+            continue;
+        }
+        if b == b'"' {
+            out.push('"');
+            i += 1;
+            while i < len {
+                if bytes[i] == b'"' {
+                    out.push('"');
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        out.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let ch = dax[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        let ch = dax[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let mut depth = 0i32;
+        let mut balanced = true;
+        for b in inner.bytes() {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth < 0 {
+                    balanced = false;
+                    break;
+                }
+            }
+        }
+        if balanced && depth == 0 {
+            s = inner;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Returns true for trivial constant RLS predicates (`TRUE()`, `FALSE()`, `1 = 1`, etc.)
+/// so full-access or deny-all role boilerplate never keeps genuinely dead tables alive.
+fn is_constant_rls_predicate(expr: &str) -> bool {
+    let compact: String = strip_dax_comments(expr)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let inner = strip_outer_parens(&compact);
+    matches!(
+        inner,
+        "" | "true()" | "false()" | "true" | "false" | "1=1" | "1=0" | "0=1" | "0=0"
+    )
+}
+
+/// Identifier-boundary check for bare table names in lowercased, comment/string-stripped DAX.
+fn contains_dax_table_ident(stripped_lower: &str, table_lower: &str) -> bool {
+    if table_lower.is_empty() {
+        return false;
+    }
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_' || c == '#';
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = stripped_lower[search_from..].find(table_lower) {
+        let start = search_from + rel_idx;
+        let end = start + table_lower.len();
+        let prev_ok = stripped_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c));
+        let next_ok = stripped_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c));
+        if prev_ok && next_ok {
+            return true;
+        }
+        search_from = start + table_lower.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Collect the set of live tables reachable from `start` along `adj` without traversing *through*
+/// any live table (i.e. stops as soon as a live table is reached).
+fn reachable_live_boundary(
+    start: &str,
+    adj: &HashMap<String, Vec<String>>,
+    live_tables: &HashSet<String>,
+) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start.to_string());
+    queue.push_back(start.to_string());
+    while let Some(cur) = queue.pop_front() {
+        if let Some(neighbors) = adj.get(&cur) {
+            for next in neighbors {
+                if live_tables.contains(next) {
+                    found.insert(next.clone());
+                } else if visited.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Strip DAX comments and double-quoted string literals (for safe bare-table & pattern scans).
@@ -532,6 +676,28 @@ pub fn where_used(report: &PbirReport, model: Option<&TmdlModel>, query: &str) -
                 }
             }
         }
+        for role in &m.roles {
+            for tp in &role.table_permissions {
+                let matched = extract_dax_refs(&tp.filter_expression).iter().any(|r| {
+                    if matches_dax_ref(r) {
+                        return true;
+                    }
+                    r.table.is_none()
+                        && m.has_column(&tp.table, &r.name)
+                        && matches_field(&tp.table, &r.name)
+                });
+                if matched {
+                    dax_hits.push(UsageHit {
+                        layer: "rls_role".into(),
+                        location: format!(
+                            "role {} / {} ({}:{})",
+                            role.name, tp.table, tp.file, tp.line
+                        ),
+                        detail: tp.filter_expression.chars().take(100).collect(),
+                    });
+                }
+            }
+        }
         for rel in &m.relationships {
             if matches_field(&rel.from_table, &rel.from_column)
                 || matches_field(&rel.to_table, &rel.to_column)
@@ -644,13 +810,28 @@ pub fn audit_unused(report: &PbirReport, model: &TmdlModel) -> UnusedAuditResult
     }
 
     let mut protected_rel_cols: HashSet<(String, String)> = HashSet::new();
+    let mut filter_out: HashMap<String, Vec<String>> = HashMap::new();
+    let mut filter_in: HashMap<String, Vec<String>> = HashMap::new();
     for rel in &model.relationships {
-        protected_rel_cols.insert((rel.from_table.to_ascii_lowercase(), rel.from_column.to_ascii_lowercase()));
-        protected_rel_cols.insert((rel.to_table.to_ascii_lowercase(), rel.to_column.to_ascii_lowercase()));
+        let ft = rel.from_table.to_ascii_lowercase();
+        let tt = rel.to_table.to_ascii_lowercase();
+        protected_rel_cols.insert((ft.clone(), rel.from_column.to_ascii_lowercase()));
+        protected_rel_cols.insert((tt.clone(), rel.to_column.to_ascii_lowercase()));
+        let (to_filters_from, from_filters_to) = rel.filter_directions();
+        if !ft.is_empty() && !tt.is_empty() && ft != tt {
+            if to_filters_from {
+                filter_out.entry(tt.clone()).or_default().push(ft.clone());
+                filter_in.entry(ft.clone()).or_default().push(tt.clone());
+            }
+            if from_filters_to {
+                filter_out.entry(ft.clone()).or_default().push(tt.clone());
+                filter_in.entry(tt.clone()).or_default().push(ft.clone());
+            }
+        }
     }
 
     // Unified fixpoint loop across measures, calculated columns, calculated tables (Field Parameters),
-    // sortByColumn chains, relationship keys, and bare-table DAX references
+    // sortByColumn chains, RLS tablePermission expressions, active filter-propagation bridges, and bare-table DAX refs
     let mut changed = true;
     while changed {
         changed = false;
@@ -764,18 +945,83 @@ pub fn audit_unused(report: &PbirReport, model: &TmdlModel) -> UnusedAuditResult
             }
         }
 
-        // C. Protect bridge/snowflake tables sitting between live tables via relationships
-        for rel in &model.relationships {
-            let ft = rel.from_table.to_ascii_lowercase();
-            let tt = rel.to_table.to_ascii_lowercase();
-            // If a table participates in a relationship with two live neighbors or is linked to a live fact
-            let links_to_live_other = model.relationships.iter().any(|other| {
-                let oft = other.from_table.to_ascii_lowercase();
-                let ott = other.to_table.to_ascii_lowercase();
-                (oft == tt && ott != ft && live_tables.contains(&ott))
-                    || (ott == tt && oft != ft && live_tables.contains(&oft))
-            });
-            if live_tables.contains(&ft) && links_to_live_other && live_tables.insert(tt) {
+        // C. Expand active RLS role tablePermission expressions (`definition/roles/*.tmdl`).
+        // Trivial constant predicates (`TRUE()` / `FALSE()`) never keep dead tables alive.
+        // A non-constant predicate is active when its target table is live OR pushes filters
+        // forward along active relationships to at least one live table (relationship-based dynamic RLS).
+        for role in &model.roles {
+            for tp in &role.table_permissions {
+                if is_constant_rls_predicate(&tp.filter_expression) {
+                    continue;
+                }
+                let tp_lt = tp.table.to_ascii_lowercase();
+                let is_active_rls = live_tables.contains(&tp_lt)
+                    || !reachable_live_boundary(&tp_lt, &filter_out, &live_tables).is_empty();
+                if !is_active_rls {
+                    continue;
+                }
+                if live_tables.insert(tp_lt.clone()) {
+                    changed = true;
+                }
+                for dr in extract_dax_refs(&tp.filter_expression) {
+                    let dname = dr.name.to_ascii_lowercase();
+                    if let Some(dt) = &dr.table {
+                        let ldt = dt.to_ascii_lowercase();
+                        if live_tables.insert(ldt.clone()) {
+                            changed = true;
+                        }
+                        if model.has_column(dt, &dr.name) {
+                            if live_cols.insert((ldt, dname)) {
+                                changed = true;
+                            }
+                        } else if meas_by_name.contains_key(&dname) && live_measures.insert(dname) {
+                            changed = true;
+                        }
+                    } else if model.has_column(&tp.table, &dr.name) {
+                        if live_cols.insert((tp_lt.clone(), dname)) {
+                            changed = true;
+                        }
+                    } else if meas_by_name.contains_key(&dname) && live_measures.insert(dname) {
+                        changed = true;
+                    }
+                }
+                let stripped = strip_dax_comments_and_strings(&tp.filter_expression).to_ascii_lowercase();
+                for tname in &table_names_lower {
+                    if !live_tables.contains(tname) && contains_dax_table_ident(&stripped, tname) {
+                        live_tables.insert(tname.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // D. Protect bridge & snowflake tables sitting on a directed active-relationship filter path
+        // between two distinct live tables (`A ->+ X ->+ B`, without crossing other live tables).
+        // Covers many-side bidirectional bridges (e.g. `dim_manager -> bridge <-> dim_employee`) and
+        // single/multi-hop snowflake dimensions, while still catching dead fact tables (no outgoing
+        // filter edge) and dangling single-neighbor bidirectional tables (`A <-> X` only reaches `A`).
+        let mut newly_live_bridges: Vec<String> = Vec::new();
+        for tname in &table_names_lower {
+            if live_tables.contains(tname) {
+                continue;
+            }
+            let live_sources = reachable_live_boundary(tname, &filter_in, &live_tables);
+            if live_sources.is_empty() {
+                continue;
+            }
+            let live_targets = reachable_live_boundary(tname, &filter_out, &live_tables);
+            if live_targets.is_empty() {
+                continue;
+            }
+            let bridges_two_distinct_live = live_sources.len() > 1
+                || live_targets.len() > 1
+                || live_sources != live_targets;
+            if bridges_two_distinct_live {
+                newly_live_bridges.push(tname.clone());
+            }
+        }
+        for b in newly_live_bridges {
+            if live_tables.insert(b) {
                 changed = true;
             }
         }
@@ -802,7 +1048,7 @@ pub fn audit_unused(report: &PbirReport, model: &TmdlModel) -> UnusedAuditResult
                 name: None,
                 file: tbl.rel_path.clone(),
                 line: Some(1),
-                note: Some("No column or measure from this table is used transitively by any visual, DAX expression, or bridge relationship".into()),
+                note: Some("No column or measure from this table is used transitively by any visual, DAX expression, RLS role, or bridge relationship".into()),
             });
         }
         for m in &tbl.measures {

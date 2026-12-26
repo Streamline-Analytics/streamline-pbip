@@ -2,7 +2,7 @@
   "name": "streamline-pbip",
   "displayName": "Streamline PBIP — Power BI PBIR & TMDL IDE, Wireframe Editor & MCP",
   "description": "Zero-dependency pure-Rust Power BI PBIP/PBIR/TMDL validator (30+ Desktop-frown rules), live hover where-used, one-click quick fixes, interactive SVG page wireframe editor, BPA, lineage, and 45-op AI MCP server for VS Code & Cursor.",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "publisher": "streamline-analytics",
   "license": "MIT",
   "homepage": "https://github.com/Streamline-Analytics/streamline-pbip",

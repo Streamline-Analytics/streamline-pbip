@@ -81,10 +81,71 @@ pub struct TmdlRelationship {
     pub from_column: String,
     pub to_table: String,
     pub to_column: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_cardinality: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_cardinality: Option<String>,
     pub cross_filtering: Option<String>,
     pub is_active: bool,
     pub file: String,
     pub line: usize,
+}
+
+impl TmdlRelationship {
+    /// Returns `(to_filters_from, from_filters_to)` for active relationships,
+    /// matching Power BI / Tabular filter-propagation semantics (including 1:1 and M:M defaults).
+    pub fn filter_directions(&self) -> (bool, bool) {
+        if !self.is_active {
+            return (false, false);
+        }
+        let from_one = self
+            .from_cardinality
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("one"));
+        let to_many = self
+            .to_cardinality
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("many"));
+        let to_one = !to_many;
+        let from_many = !from_one;
+        if let Some(cf) = self.cross_filtering.as_deref() {
+            if cf.eq_ignore_ascii_case("bothDirections") {
+                return (true, true);
+            }
+            if cf.eq_ignore_ascii_case("oneDirection") {
+                return if from_one && to_many {
+                    (false, true)
+                } else {
+                    (true, false)
+                };
+            }
+        }
+        if (from_one && to_one) || (from_many && to_many) {
+            (true, true)
+        } else if from_one && to_many {
+            (false, true)
+        } else {
+            (true, false)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TmdlTablePermission {
+    pub table: String,
+    pub filter_expression: String,
+    pub file: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TmdlRole {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_permission: Option<String>,
+    pub table_permissions: Vec<TmdlTablePermission>,
+    pub file: PathBuf,
+    pub rel_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,6 +155,8 @@ pub struct TmdlModel {
     pub culture: Option<String>,
     pub tables: Vec<TmdlTable>,
     pub relationships: Vec<TmdlRelationship>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<TmdlRole>,
     pub syntax_issues: Vec<TmdlSyntaxIssue>,
 }
 
@@ -383,12 +446,38 @@ impl TmdlModel {
             }
         }
 
+        let mut roles = Vec::new();
+        let roles_dir = def_dir.join("roles");
+        if roles_dir.is_dir() {
+            let mut rfiles: Vec<PathBuf> = std::fs::read_dir(&roles_dir)
+                .with_context(|| format!("Failed to read {}", roles_dir.display()))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.symlink_metadata()
+                        .map(|m| m.is_file() && !m.file_type().is_symlink())
+                        .unwrap_or(false)
+                        && p.extension().and_then(|s| s.to_str()) == Some("tmdl")
+                })
+                .collect();
+            rfiles.sort();
+            for rpath in rfiles {
+                let rel_str = rpath
+                    .strip_prefix(display_base)
+                    .unwrap_or(&rpath)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let (text, _) = read_text_confined(&model_root, &rpath, MAX_TEXT_FILE_BYTES)?;
+                roles.push(parse_role_tmdl(&text, &rpath, &rel_str));
+            }
+        }
+
         Ok(Self {
             model_dir: model_root,
             discourage_implicit_measures,
             culture,
             tables,
             relationships,
+            roles,
             syntax_issues,
         })
     }
@@ -952,6 +1041,8 @@ fn parse_relationships(text: &str, rel_path: &str, out: &mut Vec<TmdlRelationshi
                 from_column: String::new(),
                 to_table: String::new(),
                 to_column: String::new(),
+                from_cardinality: None,
+                to_cardinality: None,
                 cross_filtering: None,
                 is_active: true,
                 file: rel_path.to_string(),
@@ -970,6 +1061,10 @@ fn parse_relationships(text: &str, rel_path: &str, out: &mut Vec<TmdlRelationshi
                     r.to_table = tb;
                     r.to_column = col;
                 }
+            } else if let Some(v) = t.strip_prefix("fromCardinality:") {
+                r.from_cardinality = Some(v.trim().to_string());
+            } else if let Some(v) = t.strip_prefix("toCardinality:") {
+                r.to_cardinality = Some(v.trim().to_string());
             } else if let Some(v) = t.strip_prefix("crossFilteringBehavior:") {
                 r.cross_filtering = Some(v.trim().to_string());
             } else if t == "isActive: false" {
@@ -979,6 +1074,156 @@ fn parse_relationships(text: &str, rel_path: &str, out: &mut Vec<TmdlRelationshi
     }
     if let Some(r) = cur {
         out.push(r);
+    }
+}
+
+fn parse_role_tmdl(text: &str, path: &Path, rel_path: &str) -> TmdlRole {
+    let space_unit = detect_space_unit(text);
+    let fallback_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown")
+        .to_string();
+
+    let mut role_name = fallback_name;
+    let mut model_permission = None;
+    let mut table_permissions: Vec<TmdlTablePermission> = Vec::new();
+
+    #[derive(PartialEq, Eq)]
+    enum FenceTarget {
+        None,
+        Active,
+        Discard,
+    }
+
+    let mut cur_perm: Option<usize> = None;
+    let mut fence = FenceTarget::None;
+    let mut expecting_expr = false;
+    let mut expr_min_indent: usize = 0;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        let trimmed = raw_line.trim();
+        let ind = indent_level(raw_line, space_unit);
+
+        if fence != FenceTarget::None {
+            if trimmed == "```" {
+                fence = FenceTarget::None;
+                expecting_expr = false;
+                continue;
+            }
+            if fence == FenceTarget::Active {
+                if let Some(pi) = cur_perm {
+                    if !table_permissions[pi].filter_expression.is_empty() {
+                        table_permissions[pi].filter_expression.push('\n');
+                    }
+                    table_permissions[pi].filter_expression.push_str(raw_line);
+                }
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with("///") {
+            continue;
+        }
+
+        if expecting_expr {
+            let stop_for_prop = ind <= 2
+                && (trimmed.starts_with("metadataPermission:")
+                    || trimmed.starts_with("annotation ")
+                    || trimmed.starts_with("changedProperty")
+                    || trimmed.starts_with("filterExpression"));
+            if ind >= 2 && !stop_for_prop && (expr_min_indent == 0 || ind >= expr_min_indent) {
+                if expr_min_indent == 0 {
+                    expr_min_indent = ind;
+                }
+                if let Some(pi) = cur_perm {
+                    if !table_permissions[pi].filter_expression.is_empty() {
+                        table_permissions[pi].filter_expression.push('\n');
+                    }
+                    table_permissions[pi].filter_expression.push_str(trimmed);
+                    continue;
+                }
+            } else {
+                expecting_expr = false;
+                expr_min_indent = 0;
+            }
+        }
+
+        if ind == 0 {
+            if let Some(rest) = trimmed.strip_prefix("role ") {
+                let (name, _) = split_tmdl_decl(rest);
+                if !name.is_empty() {
+                    role_name = name;
+                }
+                cur_perm = None;
+            }
+            continue;
+        }
+
+        if ind == 1 {
+            cur_perm = None;
+            if let Some(v) = trimmed.strip_prefix("modelPermission:") {
+                model_permission = Some(v.trim().to_string());
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("tablePermission ") {
+                let (tname, rhs) = split_tmdl_decl(rest);
+                let mut expr = String::new();
+                if let Some(r) = rhs {
+                    if r == "```" {
+                        fence = FenceTarget::Active;
+                    } else if r.is_empty() {
+                        expecting_expr = true;
+                        expr_min_indent = 0;
+                    } else {
+                        expr = r;
+                    }
+                }
+                table_permissions.push(TmdlTablePermission {
+                    table: tname,
+                    filter_expression: expr,
+                    file: rel_path.to_string(),
+                    line: lineno,
+                });
+                cur_perm = Some(table_permissions.len() - 1);
+                continue;
+            }
+            if trimmed.ends_with("= ```") || trimmed.ends_with("=```") {
+                fence = FenceTarget::Discard;
+            }
+            continue;
+        }
+
+        // Indent >= 2 inside tablePermission block (e.g. `filterExpression = ...`)
+        if let Some(pi) = cur_perm {
+            if let Some(rest) = trimmed.strip_prefix("filterExpression") {
+                let rem = rest.trim_start();
+                if let Some(after_eq) = rem.strip_prefix('=') {
+                    let r = after_eq.trim();
+                    if r == "```" {
+                        fence = FenceTarget::Active;
+                    } else if r.is_empty() {
+                        expecting_expr = true;
+                        expr_min_indent = 0;
+                    } else {
+                        table_permissions[pi].filter_expression = r.to_string();
+                    }
+                    continue;
+                }
+            }
+        }
+        if trimmed.ends_with("= ```") || trimmed.ends_with("=```") {
+            fence = FenceTarget::Discard;
+        }
+    }
+
+    TmdlRole {
+        name: role_name,
+        model_permission,
+        table_permissions,
+        file: path.to_path_buf(),
+        rel_path: rel_path.to_string(),
     }
 }
 

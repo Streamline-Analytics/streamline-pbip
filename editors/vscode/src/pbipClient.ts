@@ -23,7 +23,7 @@ export class PbipMcpClient {
     private readonly binaryPath: string,
     private readonly workspaceRoot: string,
     private readonly logStderr?: (msg: string) => void,
-    private readonly clientVersion = "0.2.2"
+    private readonly clientVersion = "0.2.3"
   ) {}
 
   private rejectAllPending(reason: string): void {

@@ -854,3 +854,190 @@ fn minimal_diff_preserve_order_release_prefix_and_space_fit() {
     assert!(((v3.position.x + v3.position.width) - 1270.0).abs() < 0.1);
     assert!(((v3.position.y + v3.position.height) - 710.0).abs() < 0.1);
 }
+
+#[test]
+fn audit_unused_protects_bidi_bridges_snowflakes_and_rls_while_catching_dead_tables() {
+    use pbip_core::graph;
+
+    let dir = tempfile::tempdir().unwrap();
+    scaffold_synthetic_pbip(dir.path());
+    let model_dir = dir.path().join("Demo.SemanticModel/definition");
+    let tables_dir = model_dir.join("tables");
+    let roles_dir = model_dir.join("roles");
+    fs::create_dir_all(&roles_dir).unwrap();
+
+    // Add slicers binding dim_manager[manager_name] and dim_region[region_name] so both dims are live;
+    // Sales (already live via vis001) links to dim_employee (live via measure).
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    edit::create_visual(
+        &report,
+        "Executive Summary",
+        "slicer",
+        VisualPosition { x: 400.0, y: 96.0, z: 1001.0, width: 200.0, height: 80.0, tab_order: Some(1) },
+        Some("Manager"),
+        Some("dim_manager"),
+        Some("manager_name"),
+        false,
+        None,
+    )
+    .unwrap();
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    edit::create_visual(
+        &report,
+        "Executive Summary",
+        "slicer",
+        VisualPosition { x: 620.0, y: 96.0, z: 1002.0, width: 200.0, height: 80.0, tab_order: Some(2) },
+        Some("Region"),
+        Some("dim_region"),
+        Some("region_name"),
+        false,
+        None,
+    )
+    .unwrap();
+
+    fs::write(
+        tables_dir.join("Sales.tmdl"),
+        concat!(
+            "table Sales\n",
+            "\tcolumn Amount\n\t\tdataType: double\n",
+            "\tcolumn employee_no\n\t\tdataType: string\n",
+            "\tmeasure 'Net Revenue' = SUM(Sales[Amount]) + COUNTROWS(dim_employee)\n",
+            "\tpartition Sales = m\n\t\tmode: import\n\t\tsource = #table({}, {})\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        tables_dir.join("dim_employee.tmdl"),
+        concat!(
+            "table dim_employee\n",
+            "\tcolumn employee_no\n\t\tdataType: string\n",
+            "\tcolumn manager_employee_no\n\t\tdataType: string\n",
+            "\tcolumn branch_id\n\t\tdataType: string\n",
+            "\tcolumn ManagerPath = PATH(dim_employee[employee_no], dim_employee[manager_employee_no])\n\t\tdataType: string\n",
+            "\tpartition dim_employee = m\n\t\tmode: import\n\t\tsource = #table({}, {})\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        tables_dir.join("dim_manager.tmdl"),
+        "table dim_manager\n\tcolumn manager_employee_no\n\t\tdataType: string\n\tcolumn manager_name\n\t\tdataType: string\n\tpartition dim_manager = m\n\t\tmode: import\n\t\tsource = #table({}, {})\n",
+    )
+    .unwrap();
+    // Classic many-side bidirectional bridge table between live dim_manager and live dim_employee
+    fs::write(
+        tables_dir.join("bridge_employee_subtree.tmdl"),
+        "table bridge_employee_subtree\n\tcolumn ancestor_employee_no\n\t\tdataType: string\n\tcolumn descendant_employee_no\n\t\tdataType: string\n\tpartition bridge_employee_subtree = m\n\t\tmode: import\n\t\tsource = #table({}, {})\n",
+    )
+    .unwrap();
+    // Unbound snowflake intermediate table between live dim_region and live dim_employee
+    fs::write(
+        tables_dir.join("dim_branch.tmdl"),
+        "table dim_branch\n\tcolumn branch_id\n\t\tdataType: string\n\tcolumn region_id\n\t\tdataType: string\n\tpartition dim_branch = m\n\t\tmode: import\n\t\tsource = #table({}, {})\n",
+    )
+    .unwrap();
+    fs::write(
+        tables_dir.join("dim_region.tmdl"),
+        "table dim_region\n\tcolumn region_id\n\t\tdataType: string\n\tcolumn region_name\n\t\tdataType: string\n\tpartition dim_region = m\n\t\tmode: import\n\t\tsource = #table({}, {})\n",
+    )
+    .unwrap();
+    // Disconnected RLS lookup table referenced ONLY by role DAX (never by visuals or measures)
+    fs::write(
+        tables_dir.join("security_user_identity.tmdl"),
+        "table security_user_identity\n\tcolumn upn\n\t\tdataType: string\n\tcolumn employee_no\n\t\tdataType: string\n\tcolumn wami_key\n\t\tdataType: string\n\tpartition security_user_identity = m\n\t\tmode: import\n\t\tsource = #table({}, {})\n",
+    )
+    .unwrap();
+    // Relationship-based dynamic RLS table filtering live dim_region
+    fs::write(
+        tables_dir.join("rls_region_access.tmdl"),
+        "table rls_region_access\n\tcolumn region_id\n\t\tdataType: string\n\tcolumn upn\n\t\tdataType: string\n\tpartition rls_region_access = m\n\t\tmode: import\n\t\tsource = #table({}, {})\n",
+    )
+    .unwrap();
+    // Genuinely dead fact table linked single-direction to two live dims (must stay flagged!)
+    fs::write(
+        tables_dir.join("dead_fact.tmdl"),
+        "table dead_fact\n\tcolumn employee_no\n\t\tdataType: string\n\tcolumn manager_employee_no\n\t\tdataType: string\n\tcolumn cost\n\t\tdataType: double\n\tpartition dead_fact = m\n\t\tmode: import\n\t\tsource = #table({}, {})\n",
+    )
+    .unwrap();
+    // Genuinely dead dangling bidirectional table hanging off a single live table (must stay flagged!)
+    fs::write(
+        tables_dir.join("dangling_bidi.tmdl"),
+        "table dangling_bidi\n\tcolumn employee_no\n\t\tdataType: string\n\tpartition dangling_bidi = m\n\t\tmode: import\n\t\tsource = #table({}, {})\n",
+    )
+    .unwrap();
+
+    fs::write(
+        model_dir.join("relationships.tmdl"),
+        concat!(
+            "relationship rel_sales_emp\n\tfromColumn: Sales.employee_no\n\ttoColumn: dim_employee.employee_no\n\n",
+            "relationship rel_bridge_mgr\n\tfromColumn: bridge_employee_subtree.ancestor_employee_no\n\ttoColumn: dim_manager.manager_employee_no\n\n",
+            "relationship rel_bridge_emp\n\tcrossFilteringBehavior: bothDirections\n\tfromColumn: bridge_employee_subtree.descendant_employee_no\n\ttoColumn: dim_employee.employee_no\n\n",
+            "relationship rel_emp_branch\n\tfromColumn: dim_employee.branch_id\n\ttoColumn: dim_branch.branch_id\n\n",
+            "relationship rel_branch_region\n\tfromColumn: dim_branch.region_id\n\ttoColumn: dim_region.region_id\n\n",
+            "relationship rel_rls_region\n\tcrossFilteringBehavior: bothDirections\n\tfromColumn: rls_region_access.region_id\n\ttoColumn: dim_region.region_id\n\n",
+            "relationship rel_dead_emp\n\tfromColumn: dead_fact.employee_no\n\ttoColumn: dim_employee.employee_no\n\n",
+            "relationship rel_dead_mgr\n\tfromColumn: dead_fact.manager_employee_no\n\ttoColumn: dim_manager.manager_employee_no\n\n",
+            "relationship rel_dangling_bidi\n\tcrossFilteringBehavior: bothDirections\n\tfromColumn: dangling_bidi.employee_no\n\ttoColumn: dim_employee.employee_no\n",
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        roles_dir.join("Manager (dynamic).tmdl"),
+        concat!(
+            "role 'Manager (dynamic)'\n",
+            "\tmodelPermission: read\n\n",
+            "\ttablePermission dim_employee =\n",
+            "\t\t\tVAR _me =\n",
+            "\t\t\t    LOOKUPVALUE(\n",
+            "\t\t\t        security_user_identity[employee_no],\n",
+            "\t\t\t        security_user_identity[upn], LOWER(USERPRINCIPALNAME())\n",
+            "\t\t\t    )\n",
+            "\t\t\tRETURN NOT ISBLANK(_me) && PATHCONTAINS(dim_employee[ManagerPath], _me)\n\n",
+            "\ttablePermission rls_region_access = [upn] = LOWER(USERPRINCIPALNAME())\n",
+        ),
+    )
+    .unwrap();
+    // Constant TRUE() full-access gate must NOT rescue dead_fact or dangling_bidi
+    fs::write(
+        roles_dir.join("HR Full Access.tmdl"),
+        concat!(
+            "role 'HR Full Access'\n",
+            "\tmodelPermission: read\n\n",
+            "\ttablePermission dead_fact = TRUE()\n",
+            "\ttablePermission dangling_bidi = TRUE()\n",
+            "\ttablePermission bridge_employee_subtree = TRUE()\n",
+        ),
+    )
+    .unwrap();
+
+    let report = PbirReport::load(&dir.path().join("Demo.pbip")).unwrap();
+    let model = TmdlModel::load(report.semantic_model_dir.as_deref().unwrap()).unwrap();
+    assert_eq!(model.roles.len(), 2);
+
+    let audit = graph::audit_unused(&report, &model);
+    let unused_tables: Vec<&str> = audit.unused_tables.iter().map(|u| u.table.as_str()).collect();
+    assert!(!unused_tables.contains(&"bridge_employee_subtree"), "bridge must stay live: {:?}", unused_tables);
+    assert!(!unused_tables.contains(&"dim_branch"), "snowflake dim must stay live: {:?}", unused_tables);
+    assert!(!unused_tables.contains(&"security_user_identity"), "RLS lookup table must stay live: {:?}", unused_tables);
+    assert!(!unused_tables.contains(&"rls_region_access"), "relationship RLS table must stay live: {:?}", unused_tables);
+    assert!(unused_tables.contains(&"dead_fact"), "dead fact must still be flagged: {:?}", unused_tables);
+    assert!(unused_tables.contains(&"dangling_bidi"), "dangling single-neighbor bidi must still be flagged: {:?}", unused_tables);
+
+    let unused_cols: Vec<(&str, &str)> = audit
+        .unused_columns
+        .iter()
+        .map(|u| (u.table.as_str(), u.name.as_deref().unwrap_or("")))
+        .collect();
+    assert!(!unused_cols.contains(&("security_user_identity", "upn")), "RLS-referenced col must be live");
+    assert!(!unused_cols.contains(&("security_user_identity", "employee_no")), "RLS-referenced col must be live");
+    assert!(!unused_cols.contains(&("dim_employee", "ManagerPath")), "RLS-referenced calc col must be live");
+    assert!(!unused_cols.contains(&("dim_employee", "manager_employee_no")), "calc col dependency must be live");
+    assert!(!unused_cols.contains(&("rls_region_access", "upn")), "unqualified RLS col must be live");
+    assert!(unused_cols.contains(&("security_user_identity", "wami_key")), "truly unused col on RLS table must stay flagged");
+
+    // where_used also surfaces RLS role hits
+    let wu = graph::where_used(&report, Some(&model), "security_user_identity[upn]");
+    assert!(wu.dax_hits.iter().any(|h| h.layer == "rls_role"), "expected rls_role hit: {:?}", wu);
+    let wu_unq = graph::where_used(&report, Some(&model), "rls_region_access[upn]");
+    assert!(wu_unq.dax_hits.iter().any(|h| h.layer == "rls_role"), "expected unqualified rls_role hit: {:?}", wu_unq);
+}

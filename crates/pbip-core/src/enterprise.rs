@@ -615,6 +615,7 @@ mod tests {
             discourage_implicit_measures: true,
             culture: None,
             relationships: vec![],
+            roles: vec![],
             syntax_issues: vec![],
             tables: vec![TmdlTable {
                 name: "Sales".into(),
